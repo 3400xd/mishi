@@ -194,6 +194,7 @@ class SquadBrain:
         claimed_loot: set[tuple[int, int, str]] = set()
         claimed_frontiers: list[tuple[int, int]] = []
         new_last_paths: dict[str, list[tuple[int, int]]] = {}
+        self._turn_hunt_facings: dict[str, set[str]] = {}
 
         all_stable = sorted(world.mice.values(), key=lambda m: m.id)
         threats = self._assess_enemy_threats(world)
@@ -633,13 +634,17 @@ class SquadBrain:
             ) if radius > 30.0 else True
             if on_outer_ring and penalty <= 4 and turns_left >= 150:
                 return True
-        # In wolfpack mode, fighting 2v5 with <= 2 mice cuts kill rate by 65%; recall for 5 fresh mice if no free kill right here!
+        # In wolfpack mode, only recall <=2 mice if single survivor or BOTH are wounded (never kill 100+60 HP pairs!).
         if self.mode == "wolfpack" and n <= 2 and penalty <= 4:
             free_kill_here = any(
                 e.hp <= 50 and e.immunity_turns == 0 and any(m.dash_cooldown == 0 and m.id in e.seen_by for m in world.mice.values())
                 for e in world.enemies.values()
             )
-            if not free_kill_here:
+            crippled_pair = (n == 1) or (
+                sum(m.hp for m in world.mice.values()) <= 110
+                and all(m.cheese == 0 and m.armor == 0 for m in world.mice.values())
+            )
+            if crippled_pair and not free_kill_here:
                 return True
         healthy = sum(1 for m in world.mice.values() if m.hp >= 50 or m.cheese > 0)
         if healthy >= 1:
@@ -698,9 +703,9 @@ class SquadBrain:
         for m in world.mice.values():
             if m.dash_cooldown > 0 or m.id in carriers:
                 continue
-            threat = threats.get(m.id)
-            if threat and not m.armor and threat["max_dmg"] >= m.hp and m.hp <= 50:
-                continue
+            # NOTE: Do NOT skip a doomed low-HP mouse! Dashes (step 4) execute BEFORE normal
+            # movement (step 7), and hits are simultaneous (step 5) — a doomed mouse MUST strike
+            # back or finish a kill instead of dying silently while trying to KITE_SAFE!
             fx, fy = DIRS.get(m.facing, (0, 0))
             in_spawn = self._is_in_spawn(world, m)
             max_r = m.boosted_dash_range if m.cheese >= 1 else m.max_dash_range
@@ -1270,7 +1275,10 @@ class SquadBrain:
 
                 # Evaluate ALL unreserved reachable end cells within 1..m.speed steps!
                 if ed <= 18:
+                    taken_facings = getattr(self, "_turn_hunt_facings", {}).get(target_e.id, set())
+                    p1_dir, p2_dir = PERP_DIRS.get(target_e.facing, ("left", "right"))
                     best_end: tuple[int, int] | None = None
+                    best_end_facing: str | None = None
                     best_sc = -1e18
                     for idx, d in dist_idx.items():
                         if d == 0 or d > m.speed:
@@ -1310,11 +1318,22 @@ class SquadBrain:
                         in_cone = ((pred_x - px) * fdx + (pred_y - py) * fdy) >= 0
                         cone_bonus = 35.0 if in_cone else -40.0
 
-                        # Dash strike damage alignment bonus (facing == target_e.facing => 50-dmg backstab!)
-                        strike_bonus = 28.0 if end_facing == target_e.facing else (12.0 if end_facing != OPPOSITE_DIR.get(target_e.facing) else 0.0)
+                        # 4-SIDED PINCER ALIGNMENT!
+                        # Two allies with the SAME facing share one `pre` cell and CANNOT both dash `target_e`!
+                        # Spread squad across back (50 dmg) + left flank (30) + right flank (30) = 110 HP 1-turn kill!
+                        if end_facing not in taken_facings:
+                            if end_facing == target_e.facing:
+                                strike_bonus = 55.0
+                            elif end_facing in (p1_dir, p2_dir):
+                                strike_bonus = 42.0
+                            else:
+                                strike_bonus = 18.0
+                        else:
+                            strike_bonus = -25.0
+
                         # Behind enemy bonus (invisible to enemy 180-deg cone + safe from counter-dash!)
                         behind_enemy = ((px - target_e.x) * efx + (py - target_e.y) * efy) < 0
-                        behind_bonus = (42.0 if end_facing == target_e.facing else 24.0) if behind_enemy else 0.0
+                        behind_bonus = (32.0 if end_facing == target_e.facing else 20.0) if behind_enemy else 0.0
 
                         # Penalty for exposing our BACK (50-dmg backstab!) to any armed enemy in dash range!
                         back_exposed = False
@@ -1338,11 +1357,14 @@ class SquadBrain:
                         if sc > best_sc:
                             best_sc = sc
                             best_end = (px, py)
+                            best_end_facing = end_facing
 
                     if best_end is not None:
                         path = reconstruct_idx_path(parent_idx, m.pos, best_end)
                         step_path = self._finalize_turn_path(world, m, path, reserved_ends, stop_for_loot=True)
                         if step_path:
+                            if best_end_facing is not None:
+                                getattr(self, "_turn_hunt_facings", {}).setdefault(target_e.id, set()).add(best_end_facing)
                             self.mouse_goals[m.id] = best_end
                             return (
                                 {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
@@ -1613,7 +1635,11 @@ class SquadBrain:
 
         if is_hunter and pack_target is not None:
             pt_dist = abs(pack_target.x - m.x) + abs(pack_target.y - m.y)
-            loot_thresh = 11.0 if pt_dist <= 14 else 4.2
+            # While on dash cooldown, scoop nearby bags/armor/boots/cheese/coins aggressively!
+            if m.dash_cooldown > 0:
+                loot_thresh = 3.0
+            else:
+                loot_thresh = 7.5 if pt_dist <= 14 else 3.5
         else:
             loot_thresh = 1.8
         if best_loot is not None and best_loot_score > loot_thresh:

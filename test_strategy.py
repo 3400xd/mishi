@@ -504,6 +504,40 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         w0_cmd = next(c for c in cmd["mice"] if c["id"] == "w0")
         self.assertEqual(w0_cmd.get("target"), "e_kill")
 
+    def test_wolfpack_pincer_spreads_attack_facings_and_keeps_healthy_pair(self):
+        world = WorldState(round_id="r_pincer")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, y] for x in range(795, 815) for y in range(405, 418)]
+        world.update({
+            "roundId": "r_pincer",
+            "turnNo": 80,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [800, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 1},
+                {"id": "w1", "position": [801, 410], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 1},
+                {"id": "w2", "position": [801, 412], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 1},
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "t1", "position": [806, 411], "facing": "right", "hp": 100,
+                 "speed": 5, "dashCooldown": 2, "seenBy": ["w0", "w1", "w2"]},
+            ],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        brain.decide(world, 1000.0)
+        # Multiple distinct attack facings chosen around e1 so next turn they won't collide on one `pre`!
+        self.assertGreaterEqual(len(brain._turn_hunt_facings.get("e1", set())), 2)
+
+        # Healthy pair (100 + 60 HP) must NOT self-recall in wolfpack
+        world.mice.pop("w2")
+        world.mice["w1"].hp = 60
+        world.estimated_score = 30
+        world.expedition_lost = 3
+        self.assertFalse(brain._should_recall(world, turns_left=400))
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):
