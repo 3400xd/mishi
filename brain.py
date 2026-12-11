@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
 from config import (
     CELL,
     DELTA_TO_DIR,
+    DIR_LIST,
     DIRS,
     EXIT,
     OPPOSITE_DIR,
@@ -62,6 +64,8 @@ class SquadBrain:
         self.mouse_roles: dict[str, str] = {}
         self.mouse_pos_hist: dict[str, list[tuple[int, int]]] = {}
         self.blacklisted_goals: dict[tuple[int, int], int] = {}
+        self.courier_ids: set[str] = set()
+        self.scout_id: str | None = None
         self.round_id: str = ""
 
     def reset(self, round_id: str) -> None:
@@ -72,6 +76,8 @@ class SquadBrain:
         self.mouse_roles.clear()
         self.mouse_pos_hist.clear()
         self.blacklisted_goals.clear()
+        self.courier_ids.clear()
+        self.scout_id = None
 
     def process_feedback(self, world: WorldState) -> None:
         if self.last_dash_targets:
@@ -134,6 +140,7 @@ class SquadBrain:
             return {"roundId": world.round_id, "turnNo": world.turn_no, "mice": []}
 
         turns_left = world.turns_left(now_ts)
+        self._evac_decisions = {}
 
         if self._should_recall(world, turns_left):
             self.last_paths.clear()
@@ -154,10 +161,17 @@ class SquadBrain:
         new_last_paths: dict[str, list[tuple[int, int]]] = {}
 
         all_stable = sorted(world.mice.values(), key=lambda m: m.id)
+        threats = self._assess_enemy_threats(world)
+        if self.mode == "adaptive":
+            self.courier_ids = self._select_couriers(world, turns_left, threats)
+            self.scout_id = self._select_scout(world, turns_left, threats)
+            self._evac_decisions.update((m.id, m.id in self.courier_ids) for m in all_stable)
+        carriers = {m.id for m in all_stable if self._should_evacuate(world, m, turns_left)}
         if self.mode == "wolfpack":
             hunter_list = all_stable[:-1] if len(all_stable) == 5 and not world.exit_cells else all_stable
         else:
-            hunter_list = all_stable[:3] if len(all_stable) >= 3 else all_stable
+            eligible = [m for m in all_stable if m.id not in carriers and m.id != self.scout_id]
+            hunter_list = eligible[:-1] if self.mode == "hybrid" and len(eligible) == 5 and not world.exit_cells else eligible
 
         # Keep ALL 5 hunters together in ONE unified 5-lane abreast phalanx (CW = +1)!
         # 5 mice together = 5^2 Lanchester firepower (zero isolated 2v5 deaths) while distinct
@@ -172,21 +186,28 @@ class SquadBrain:
         diver_ids = {m.id for m in all_stable if m.id not in hunter_ids}
 
         # 1. Threat assessment + Coordinated 1-turn executions & Wolf-Pack chain-dashes!
-        threats = self._assess_enemy_threats(world)
-        carriers = {m.id for m in world.mice.values() if self._should_evacuate(world, m, turns_left)}
-        dash_cmds = self._plan_dashes(world, threats, hunter_ids, reserved_dash_ends, carriers)
-        for mid, cmd in dash_cmds.items():
-            commands[mid] = cmd
-            self.mouse_roles[mid] = "DASH_KILL"
+        # Reserve survival actions before planning offensive dashes.
+
+        # A mouse that cannot survive the ball should leave its path if possible.
+        for mid, m in world.mice.items():
+            if m.cap or m.hp > 75 or m.pos not in world.ball_danger_cells:
+                continue
+            dodge = self._find_ball_dodge(world, m, reserved_move_ends)
+            if dodge:
+                commands[mid] = {"id": mid, "path": [list(pos) for pos in dodge]}
+                new_last_paths[mid] = dodge
+                reserved_move_ends.add(dodge[-1])
+                self.mouse_roles[mid] = "DODGE_BALL"
 
         # 2. Pre-dash survival: Emergency HEAL or DEFEND_TURN (both execute BEFORE enemy dashes!)
         for mid, m in world.mice.items():
             if mid in commands:
                 continue
             threat_info = threats.get(mid)
-            if m.cheese >= 1 and m.hp <= 55:
+            exploring = mid == self.scout_id or mid in carriers
+            if m.cheese >= 1 and (m.hp <= 55 or (exploring and not m.cap and m.hp <= 75)):
                 danger_now = threat_info is not None and threat_info["max_dmg"] >= m.hp
-                if danger_now or m.hp <= 50:
+                if danger_now or m.hp <= 50 or (exploring and not m.cap and m.hp <= 75):
                     eat = 2 if (m.cheese >= 2 and m.hp <= 30 and danger_now) else 1
                     commands[mid] = {"id": mid, "heal": eat}
                     reserved_move_ends.add(m.pos)
@@ -214,6 +235,17 @@ class SquadBrain:
                     reserved_move_ends.add(dodge[-1])
                     self.mouse_roles[mid] = "DODGE_BALL"
 
+        protected = carriers | set(commands)
+        protected.update(m.id for m in world.mice.values() if m.coins >= 2)
+        if self.scout_id is not None:
+            protected.add(self.scout_id)
+        reserved_dash_ends.update(reserved_move_ends)
+        dash_cmds = self._plan_dashes(world, threats, hunter_ids, reserved_dash_ends, protected)
+        for mid, cmd in dash_cmds.items():
+            commands[mid] = cmd
+            self.mouse_roles[mid] = "DASH_KILL"
+        reserved_move_ends.update(reserved_dash_ends)
+
         # 4. Per-wing shared targets & anchors!
         frontiers = self._extract_frontiers(world) if diver_ids else []
         alpha_ids = {mid for mid, w in wing_of.items() if w == 1}
@@ -233,6 +265,7 @@ class SquadBrain:
             key=lambda m: (
                 0 if self._is_in_spawn(world, m) else 1,
                 0 if self._should_evacuate(world, m, turns_left) else 1,
+                0 if m.id == self.scout_id else 1,
                 0 if m.hp <= 60 else 1,
                 m.hp,
                 m.id,
@@ -240,7 +273,12 @@ class SquadBrain:
         )
 
         # 5. Plan full-graph BFS movement for each remaining mouse
+        pending_positions = Counter(m.pos for m in remaining) if self.mode == "adaptive" else Counter()
         for m in remaining:
+            if self.mode == "adaptive":
+                pending_positions[m.pos] -= 1
+                if not pending_positions[m.pos]:
+                    del pending_positions[m.pos]
             is_hunter = (m.id in hunter_ids) and (not self._should_evacuate(world, m, turns_left))
             w_dir = wing_of.get(m.id, 1)
             cmd, path_used, role = self._plan_mouse_move(
@@ -254,7 +292,7 @@ class SquadBrain:
                 pack_target=wing_targets.get(w_dir),
                 pack_anchor=wing_anchors.get(w_dir, (world.center_x, world.center_y)),
                 frontiers=frontiers,
-                reserved_ends=reserved_move_ends,
+                reserved_ends=reserved_move_ends | pending_positions.keys(),
                 claimed_loot=claimed_loot,
                 claimed_frontiers=claimed_frontiers,
             )
@@ -277,15 +315,108 @@ class SquadBrain:
     def _is_in_spawn(self, world: WorldState, m: MouseState) -> bool:
         return not world.mouse_left_spawn.get(m.id, True)
 
+    def _select_scout(self, world: WorldState, turns_left: int,
+                      threats: dict[str, dict[str, Any]]) -> str | None:
+        if self.courier_ids or world.exit_cells or turns_left < 100:
+            return None
+        current = world.mice.get(self.scout_id)
+        if current is not None and current.id not in threats and (current.hp > 75 or current.cap or current.cheese):
+            return current.id
+        if len(world.mice) != 5:
+            return None
+        if any(self._is_in_spawn(world, m) for m in world.mice.values()):
+            return None
+        candidates = [m for m in world.mice.values()
+                      if m.id not in threats
+                      and m.hp >= 75 and (m.hp > 75 or m.cap or m.cheese)
+                      and (m.boots or m.cap or m.cheese
+                                         or world.turn_no - world.expedition_start_turn >= 12)
+                      and world.dist_to_center(m.x, m.y) * 1.8 / max(1, m.speed) + 50 < turns_left]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda m: (
+            bool(m.cap), m.coins, m.boots, m.hp, -world.dist_to_center(m.x, m.y), m.id,
+        )).id
+
+    def _select_couriers(self, world: WorldState, turns_left: int,
+                         threats: dict[str, dict[str, Any]]) -> set[str]:
+        candidates = []
+        late_deliveries: set[str] = set()
+        for m in world.mice.values():
+            if self._is_in_spawn(world, m) or not m.coins:
+                continue
+            committed = m.id in self.courier_ids
+            last_loaded_mouse = len(world.mice) == 1 and m.coins >= 4
+            if not world.exit_cells and m.coins < 4 and not committed:
+                continue
+            distances, _ = full_known_bfs(world, m.pos, allow_spawn=False,
+                                           avoid_balls=True, avoid_traps=(m.cap == 0))
+            known_distance = min((distances.get(y * STRIDE + x, math.inf)
+                                  for x, y in world.exit_cells), default=math.inf)
+            speed = max(1, m.speed)
+            if math.isfinite(known_distance):
+                travel_turns = math.ceil(known_distance / speed)
+                if travel_turns > turns_left:
+                    continue
+                if travel_turns + 15 >= turns_left:
+                    late_deliveries.add(m.id)
+                    continue
+                wounded = m.hp <= 50 and not m.cheese
+                if not (committed or m.coins >= 4 or travel_turns <= 6 or wounded):
+                    continue
+                if len(world.mice) < 5 and not committed and travel_turns > 6 and m.coins < 4:
+                    continue
+            else:
+                if len(world.mice) < 5 and not committed and not last_loaded_mouse and (m.coins < 4 or (m.hp <= 50 and not (m.cap or m.cheese))):
+                    continue
+                depth = world.dist_to_center(m.x, m.y)
+                travel_turns = math.ceil(depth * 1.8 / speed)
+                if travel_turns + 25 >= turns_left:
+                    continue
+                if not (committed or last_loaded_mouse) and not any(
+                    0 < d <= 4 * speed and world.dist_to_center(idx % STRIDE, idx // STRIDE) <= depth - 8
+                    for idx, d in distances.items()
+                ):
+                    continue
+            if not committed and m.id in threats:
+                continue
+            value_per_turn = (15 * m.coins + 1) / max(1, travel_turns)
+            candidates.append((committed, math.isfinite(known_distance), value_per_turn, m.id))
+        if late_deliveries:
+            return late_deliveries
+        return {max(candidates)[-1]} if candidates else set()
+
     def _should_evacuate(self, world: WorldState, m: MouseState, turns_left: int) -> bool:
+        cache = getattr(self, "_evac_decisions", None)
+        if cache is None:
+            cache = self._evac_decisions = {}
+        if m.id not in cache:
+            cache[m.id] = self._compute_evacuation(world, m, turns_left)
+        return cache[m.id]
+
+    def _compute_evacuation(self, world: WorldState, m: MouseState, turns_left: int) -> bool:
         if self.mode == "wolfpack":
             if not world.exit_cells:
                 return False
             return m.coins > 0 and (m.coins >= 4 or turns_left <= 20 or
                                     any(abs(m.x-x) + abs(m.y-y) <= m.speed for x, y in world.exit_cells))
         if m.coins <= 0:
-            return False
-        if m.coins >= m.max_coins:
+            return bool(world.exit_cells) and (len(world.mice) <= 2 or turns_left <= 35)
+        if m.coins >= min(4, m.max_coins):
+            return True
+        dist_idx, _ = full_known_bfs(
+            world, m.pos, allow_spawn=self._is_in_spawn(world, m),
+            avoid_balls=True, avoid_traps=(m.cap == 0)
+        )
+        distances = [dist_idx[y * STRIDE + x] for x, y in world.exit_cells
+                     if y * STRIDE + x in dist_idx]
+        distance = min(distances) if distances else world.dist_to_center(m.x, m.y) * 1.8
+        travel_turns = math.ceil(distance / max(1, m.speed))
+        if travel_turns + 15 >= turns_left:
+            return True
+        if m.hp <= 50 and m.cheese == 0:
+            return True
+        if m.coins >= 3 and travel_turns <= 25:
             return True
         dist_c = world.dist_to_center(m.x, m.y)
         est_turns = (dist_c * 1.55) / max(1, m.speed)
@@ -375,6 +506,9 @@ class SquadBrain:
         for m in world.mice.values():
             if m.dash_cooldown > 0 or m.id in carriers:
                 continue
+            threat = threats.get(m.id)
+            if threat and not m.armor and threat["max_dmg"] >= m.hp and m.hp <= 50:
+                continue
             fx, fy = DIRS.get(m.facing, (0, 0))
             in_spawn = self._is_in_spawn(world, m)
             max_r = m.boosted_dash_range if m.cheese >= 1 else m.max_dash_range
@@ -392,7 +526,10 @@ class SquadBrain:
                 needs_boost = n_steps > m.max_dash_range
                 if needs_boost and m.cheese < 1:
                     continue
-                if pre in world.ball_danger_cells and m.cap == 0:
+                route = [m.pos, *steps_path]
+                if any(p in world.ball_danger_cells for p in route) and not m.cap:
+                    continue
+                if any(world.is_trap_active(*p) for p in route):
                     continue
                 dmg = self._dash_damage(m.facing, e.facing)
                 options_by_enemy.setdefault(e.id, []).append(
@@ -501,7 +638,7 @@ class SquadBrain:
                 efx, efy = DIRS.get(e.facing, (0, 0))
                 enemy_facing_away = (m.x - e.x) * efx + (m.y - e.y) * efy < 0
                 safe_from_retaliation = (m.id not in threats) and (e.dash_cooldown > 0 or enemy_facing_away)
-                if m.hp < 50 and not safe_from_retaliation:
+                if not safe_from_retaliation and (m.hp < 70 or nearby_allies < 2):
                     continue
                 is_hunter = m.id in hunter_ids
 
@@ -510,7 +647,7 @@ class SquadBrain:
                     take_opener = True
                 elif is_hunter and o.raw_damage >= 30 and (nearby_allies >= 1 or enemy_facing_away or e.dash_cooldown > 0):
                     take_opener = True
-                elif is_hunter and o.raw_damage >= 20 and (nearby_allies >= 1 or e.armor > 0 or e.hp <= 60):
+                elif is_hunter and safe_from_retaliation and nearby_allies >= 2 and e.hp <= 40 and not e.armor:
                     take_opener = True
 
                 if take_opener:
@@ -533,7 +670,7 @@ class SquadBrain:
     ) -> list[tuple[int, int]]:
         in_spawn = self._is_in_spawn(world, m)
         dist_idx, parent_idx = full_known_bfs(
-            world, m.pos, allow_spawn=in_spawn, avoid_balls=False, avoid_traps=(m.cap == 0), max_nodes=200
+            world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=True, max_nodes=200
         )
         best: tuple[int, int] | None = None
         best_d = 999
@@ -541,7 +678,7 @@ class SquadBrain:
             if d == 0 or d > m.speed:
                 continue
             pos = (idx % STRIDE, idx // STRIDE)
-            if pos in world.ball_danger_cells or pos in reserved_ends:
+            if pos in world.ball_danger_cells or pos in reserved_ends or world.trap_reactivates_next_turn(*pos):
                 continue
             path = reconstruct_idx_path(parent_idx, m.pos, pos)
             bad = any((a, b) in world.ball_danger_edges for a, b in zip([m.pos] + path[:-1], path))
@@ -563,7 +700,7 @@ class SquadBrain:
             if not (3 <= x < GRID_SIZE - 3 and 3 <= y < GRID_SIZE - 3):
                 continue
             idx = y * STRIDE + x
-            if grid[idx] != CELL or cleared[idx]:
+            if grid[idx] != CELL or (cleared[idx] and self.mode != "adaptive"):
                 continue
             real_open_score = 0
             for dx, dy in NEIGHBORS:
@@ -575,10 +712,11 @@ class SquadBrain:
                 ry = uy - cy
                 if rx * rx + ry * ry > r_outer_sq:
                     continue
-                if grid[uidx - 1] == WALL and grid[uidx + 1] == WALL:
-                    continue
-                if grid[uidx - STRIDE] == WALL and grid[uidx + STRIDE] == WALL:
-                    continue
+                if self.mode != "adaptive":
+                    if grid[uidx - 1] == WALL and grid[uidx + 1] == WALL:
+                        continue
+                    if grid[uidx - STRIDE] == WALL and grid[uidx + STRIDE] == WALL:
+                        continue
                 adj_unk = (
                     (1 if grid[uidx + 1] == UNKNOWN else 0)
                     + (1 if grid[uidx - 1] == UNKNOWN else 0)
@@ -605,6 +743,8 @@ class SquadBrain:
     def _item_value_for_mouse(self, m: MouseState, item: LootItem, world: WorldState) -> float:
         age_decay = max(0.35, 1.0 - (world.turn_no - item.last_seen_turn) * 0.005)
         k = item.kind
+        if self.mode == "adaptive":
+            return self._adaptive_loot_value(m, item) * age_decay
         if k == "boots":
             return (240.0 if m.boots == 0 else 0.0) * age_decay
         if k == "armor":
@@ -653,6 +793,29 @@ class SquadBrain:
                 val += 25.0 * min(m.max_coins - m.coins, c["coins"])
             return val * age_decay
         return 0.0
+
+    def _adaptive_loot_value(self, mouse: MouseState, item: LootItem) -> float:
+        delivering = mouse.id == self.scout_id or mouse.id in self.courier_ids
+        coin_room = max(0, mouse.max_coins - mouse.coins)
+        cheese_room = max(0, mouse.max_cheese - mouse.cheese)
+        values = {
+            "boots": 240 if not mouse.boots else 0,
+            "armor": (115 if delivering else 175) if not mouse.armor else 0,
+            "cap": (230 if delivering or mouse.hp <= 75 else 100) if not mouse.cap else 0,
+            "belt": (150 if delivering or mouse.coins >= 3 else 55) if not mouse.belt else 0,
+            "cheese": 240 if mouse.hp <= 75 else (95 if not mouse.cheese else 30),
+            "coins": 125 if delivering else 85,
+        }
+        if item.kind == "bag" and item.bag_contents is None:
+            return 105 if not (mouse.boots and (mouse.cap if delivering else mouse.armor)) else 40
+        contents = item.bag_contents if item.kind == "bag" else {
+            "coins" if item.kind == "coin" else item.kind: item.amount
+        }
+        total = 0.0
+        for kind, amount in (contents or {}).items():
+            capacity = coin_room if kind == "coins" else cheese_room if kind == "cheese" else 1
+            total += values.get(kind, 0) * min(capacity, max(0, amount))
+        return total
 
     def _inward_cardinal_dir(self, world: WorldState, pos: tuple[int, int]) -> str:
         dx = world.center_x - pos[0]
@@ -1031,11 +1194,12 @@ class SquadBrain:
         claimed_frontiers: list[tuple[int, int]],
     ) -> tuple[dict[str, Any], list[tuple[int, int]], str]:
         in_spawn = self._is_in_spawn(world, m)
+        cautious = self.mode == "adaptive" and (m.id == self.scout_id or m.id in self.courier_ids)
 
         dist_idx, parent_idx = full_known_bfs(
-            world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=(m.cap == 0)
+            world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=(cautious or m.cap == 0)
         )
-        if len(dist_idx) <= 4:
+        if len(dist_idx) <= 4 and not cautious:
             dist_idx, parent_idx = full_known_bfs(
                 world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=False
             )
@@ -1090,23 +1254,41 @@ class SquadBrain:
                         "EVAC_EXIT",
                     )
 
+        # The documented arena response does not label the exit. Probe the
+        # estimated center before waiting for an already-confirmed exit cell.
+        if cautious and not world.exit_cells:
+            probe = self._center_probe(world, m, dist_idx, parent_idx, reserved_ends)
+            if probe:
+                return {"id": m.id, "path": [list(p) for p in probe]}, probe, "PROBE_EXIT"
+
         # MODE 3: HIGH-VALUE NEARBY LOOT (boots, armor, cheese, bags on outer ring!)
         best_loot: LootItem | None = None
         best_loot_score = 0.0
         R = world.radius_est
+        resupplying = self.mode == "adaptive" and m.id in self.courier_ids
         for key, item in world.loot.items():
             if key in claimed_loot:
                 continue
             d = dist_idx.get(item.y * STRIDE + item.x)
             if d is None or d == 0:
                 continue
-            if is_hunter and world.dist_to_center(item.x, item.y) < R - 18.0:
+            nearby_coin = self.mode == "adaptive" and d <= m.speed and (
+                item.kind == "coin" or (item.kind == "bag" and (item.bag_contents or {}).get("coins", 0) > 0)
+            )
+            if is_hunter and not nearby_coin and world.dist_to_center(item.x, item.y) < R - 18.0:
                 continue
             if item.kind == "bag" and item.bag_contents is None and d > (35 if m.hp <= 50 else 22):
                 continue
             if d > (55 if (m.hp <= 55 and item.kind == "cheese") else (28 if is_hunter else 80)):
                 continue
             val = self._item_value_for_mouse(m, item, world)
+            if resupplying:
+                if d > m.speed:
+                    continue
+                supplies = (item.bag_contents or {}) if item.kind == "bag" else {item.kind: item.amount}
+                val = (230 if supplies.get("cap", 0) and not m.cap else 0)
+                if supplies.get("cheese", 0) and m.hp <= 75 and m.cheese < m.max_cheese:
+                    val += 240
             if val <= 0.0:
                 continue
             score = val / (d + 2.5)
@@ -1116,13 +1298,16 @@ class SquadBrain:
 
         loot_thresh = 4.2 if (is_hunter and pack_target is not None) else 1.8
         if best_loot is not None and best_loot_score > loot_thresh:
-            claimed_loot.add((best_loot.x, best_loot.y, best_loot.kind))
             goal = (best_loot.x, best_loot.y)
             full_path = reconstruct_idx_path(parent_idx, m.pos, goal)
-            step_path = self._finalize_nonblocking_path(
-                world, m, full_path, dist_idx, parent_idx, reserved_ends, lane_idx
-            )
+            if self.mode == "adaptive":
+                step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=False)
+            else:
+                step_path = self._finalize_nonblocking_path(
+                    world, m, full_path, dist_idx, parent_idx, reserved_ends, lane_idx
+                )
             if step_path:
+                claimed_loot.update(key for key in world.loot if key[:2] == goal)
                 self.mouse_goals[m.id] = goal
                 return (
                     {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
@@ -1156,7 +1341,7 @@ class SquadBrain:
             if (fx, fy) in self.blacklisted_goals:
                 continue
             d = dist_idx.get(fy * STRIDE + fx)
-            if d is None:
+            if d is None or (self.mode == "adaptive" and (d == 0 or (fx, fy) in reserved_ends)):
                 continue
             reachable_frontiers.append((fx, fy, unk_cnt, dc, d))
             if dc < min_reach_dc:
@@ -1175,7 +1360,8 @@ class SquadBrain:
                 for cfx, cfy in claimed_frontiers
                 if math.hypot(fx - cfx, fy - cfy) < 18.0
             )
-            score = depth_val + opening_bonus + sticky - d - repel
+            revisit = min(40, world.visited[fy * STRIDE + fx] * 2) if cautious else 0
+            score = depth_val + opening_bonus + sticky - d - repel - revisit
             if score > best_fr_score:
                 best_fr_score = score
                 best_fr = (fx, fy)
@@ -1192,7 +1378,38 @@ class SquadBrain:
                     "DIVE_CENTER",
                 )
 
+        if cautious:
+            # A dead end in the current view may have an unseen branch behind us.
+            for direction, dx, dy in DIR_LIST:
+                x, y = m.x + dx, m.y + dy
+                if direction != m.facing and world.in_bounds(x, y) and world.cell_type(x, y) == UNKNOWN:
+                    return {"id": m.id, "facing": direction}, [], "SCOUT_LOOK"
         return {"id": m.id}, [], "WAIT"
+
+    def _center_probe(
+        self,
+        world: WorldState,
+        mouse: MouseState,
+        distances: dict[int, int],
+        parents: dict[int, int],
+        reserved_ends: set[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        if world.center_confidence < 10 and world.arena_size is None:
+            return []
+        candidates = []
+        for idx, distance in distances.items():
+            x, y = idx % STRIDE, idx // STRIDE
+            if not distance or world.visited[idx] or (x, y) in reserved_ends:
+                continue
+            depth = world.dist_to_center(x, y)
+            if depth <= 14:
+                candidates.append((depth, distance, x, y))
+        for _, _, x, y in sorted(candidates)[:8]:
+            route = reconstruct_idx_path(parents, mouse.pos, (x, y))
+            steps = self._finalize_turn_path(world, mouse, route, reserved_ends, stop_for_loot=False)
+            if steps:
+                return steps
+        return []
 
     def _is_still_frontier(self, world: WorldState, pos: tuple[int, int]) -> bool:
         x, y = pos
@@ -1241,7 +1458,7 @@ class SquadBrain:
             if stop_for_loot and nxt not in reserved_ends:
                 if self._cell_has_wanted_loot(world, m, nxt):
                     break
-        while clipped and clipped[-1] in reserved_ends:
+        while clipped and (clipped[-1] in reserved_ends or world.trap_reactivates_next_turn(*clipped[-1])):
             clipped.pop()
         return clipped
 

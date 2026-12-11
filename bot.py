@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import time
 from typing import Any
 
@@ -78,7 +79,7 @@ def main() -> None:
         default="auto",
         help="'auto' plays test and automatically switches to prod the instant final rounds start!",
     )
-    parser.add_argument("--mode", choices=["wolfpack", "hybrid"], default="wolfpack")
+    parser.add_argument("--mode", choices=["wolfpack", "hybrid", "adaptive"], default="wolfpack")
     parser.add_argument("--no-viz", action="store_true")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--max-turns", type=int, default=0, help="Stop after N turns (0=forever)")
@@ -123,6 +124,7 @@ def main() -> None:
     last_prod_watch = 0.0
     turns_played = 0
     seen_special_keys: set[str] = set()
+    round_log = None
 
     try:
         while True:
@@ -176,15 +178,23 @@ def main() -> None:
             rid = str(arena.get("roundId", ""))
             tno = int(arena.get("turnNo", -1))
             next_in = float(arena.get("nextTurnIn", 1.0))
+            arena_received_at = time.monotonic()
 
             if rid != last_round_id:
                 print(f"[{current_env.upper()} ROUND] New round: {rid} (turn {tno})", flush=True)
+                if round_log is not None:
+                    round_log.close()
+                safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", rid)
+                round_log = (cfg.log_dir / f"round_{current_env}_{safe_id}.jsonl").open("ab")
+                round_log.write(orjson.dumps({"event": "segment_start", "roundId": rid,
+                                             "turnNo": tno, "mode": args.mode}) + b"\n")
+                round_end_ts = world.round_end_ts
                 world = WorldState(round_id=rid)
+                if round_end_ts is not None and round_end_ts > time.time():
+                    world.round_end_ts = round_end_ts
                 brain.reset(rid)
                 last_round_id = rid
                 last_turn_acted = -1
-                sync_round_schedule(api, world)
-                last_schedule_check = time.monotonic()
 
             if tno == last_turn_acted:
                 sleep_s = min(max(next_in + 0.04, 0.12), 0.7)
@@ -198,12 +208,22 @@ def main() -> None:
             payload = brain.decide(world, now_ts)
             think_ms = (time.monotonic() - t_think0) * 1000.0
 
-            if payload.get("mice") or payload.get("recall"):
+            move_result = None
+            remaining = next_in - (time.monotonic() - arena_received_at)
+            if (payload.get("mice") or payload.get("recall")) and remaining < 0.035:
+                move_result = {"skipped": "turn_deadline"}
+                brain.last_paths.clear()
+                brain.last_dash_targets.clear()
+            elif payload.get("mice") or payload.get("recall"):
                 try:
                     mcode, mresp = api.post_move(payload)
+                    move_result = {"status": mcode, "errors": mresp.get("errors", []) if isinstance(mresp, dict) else []}
                     if mcode != 200 or (isinstance(mresp, dict) and mresp.get("errors")):
+                        brain.last_paths.clear()
+                        brain.last_dash_targets.clear()
                         print(f"[MOVE ERR] HTTP {mcode} t={tno}: {mresp}", flush=True)
                 except Exception as e:
+                    move_result = {"exception": type(e).__name__}
                     print(f"[MOVE EXC] t={tno}: {e}", flush=True)
 
             if new_keys or world.had_invalid_move:
@@ -214,6 +234,17 @@ def main() -> None:
             turns_played += 1
 
             turns_left = world.turns_left(now_ts)
+            if round_log is not None:
+                round_log.write(orjson.dumps({
+                    "event": "turn", "turnNo": tno, "turnsLeftEstimate": turns_left,
+                    "scoreEstimate": world.estimated_score, "exitCells": sorted(world.exit_cells),
+                    "scoutId": brain.scout_id, "courierIds": sorted(brain.courier_ids),
+                    "roles": {mid: brain.mouse_roles.get(mid) for mid in world.mice},
+                    "ownMice": arena.get("mice", []), "moves": arena.get("moves", []),
+                    "trapEvents": arena.get("trapEvents", []), "command": payload,
+                    "submit": move_result, "thinkMs": round(think_ms, 2),
+                }) + b"\n")
+                round_log.flush()
             if viz:
                 viz.update(world, brain, turns_left, api.last_rtt_ms, think_ms)
 
@@ -239,6 +270,8 @@ def main() -> None:
     except KeyboardInterrupt:
         print("[BOT] Interrupted by user.", flush=True)
     finally:
+        if round_log is not None:
+            round_log.close()
         if viz:
             viz.stop()
         if prod_watch_api is not None:

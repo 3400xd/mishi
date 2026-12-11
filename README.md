@@ -1,15 +1,16 @@
-# DatsEscape Top-1 Bot (`mishi`)
+# DatsEscape bot (`mishi`)
 
 Autonomous multi-agent squad AI for the **DatsEscape** hackathon (`datsteam.dev`).
 
 ## Architecture
-- `bot.py` — High-precision turn loop (`nextTurnIn` sync, `--env auto` seamless switch from `test` to `prod` the instant final rounds start, `<15 ms` decision latency).
+- `bot.py` — Turn loop, per-round JSONL telemetry, and `--env auto` switch from test to production when a final round starts.
 - `api.py` — Persistent HTTP/1.1 keep-alive client with strict `<= 3 req/s` sliding-window rate limiter.
-- `world.py` — Persistent `1200x1200` Fog-of-War world state, circle-fit maze geometry, hidden-bag & `N+6` trap tracker, 6-cell rolling ball trajectory simulator.
+- `world.py` — Persistent fog-of-war world state, map-size-aware center, circle-fit geometry, trap tracker, and rolling-ball trajectory simulator.
 - `pathfinding.py` — Integer-packed full known-graph BFS & dash pathfinder.
-- `brain.py` — **v13 Unified 5-Lane Abreast Wolf-Pack & Hybrid Squad AI**:
-  - `wolfpack` mode: All 5 mice sweep together as one overwhelming 5-lane abreast phalanx (`5^2` Lanchester firepower, zero isolated 2v5 losses, zero teammate LOS `seenBy` occlusion, zero `reserved_ends` traffic jams), direct `1..speed` aiming-while-moving with enemy velocity prediction (`e.walked`), wounded-first cheese/armor distribution, lethal-phase unique-max-damage kill-stealing, low-HP kiting, and crippled-squad recall.
-  - `hybrid` mode: 3 outer-ring hunters + 2 deep center divers with 2-cell corridor pinhole filtering.
+- `brain.py` — Squad tactics with three modes:
+  - `wolfpack` (default): five hunters move together and seek kills.
+  - `hybrid`: hunters and center divers.
+  - `adaptive`: keeps a hunting group, sends a safe scout toward the exit, and routes loaded couriers to evacuation. This mode is experimental until compared over complete test rounds.
 - `visualizer.py` — Real-time HTML5 Canvas radar (`http://127.0.0.1:8765`).
 
 ## Quick Start
@@ -19,8 +20,14 @@ cp .env.example .env
 uv venv .venv --python 3.12
 uv pip install --python .venv\Scripts\python.exe httpx orjson numpy scipy aiohttp
 
-# Auto mode (plays test rounds and automatically switches to prod finals on start!)
+# Play test rounds and switch to production when finals start
 .\.venv\Scripts\python.exe bot.py --env auto --mode wolfpack --port 8765
+
+# Try the scouting and courier strategy on the test server
+.\.venv\Scripts\python.exe bot.py --env test --mode adaptive --port 8765
+
+# Local checks
+.\.venv\Scripts\python.exe -m unittest test_strategy -q
 ```
 
 Проект создали Новиков и ювелирный магазин.

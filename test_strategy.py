@@ -1,0 +1,192 @@
+import unittest
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from brain import SquadBrain
+from config import CELL
+from world import LootItem, STRIDE, WorldState
+
+
+class EvacuationTests(unittest.TestCase):
+    def evaluate(self, coins=1, hp=100, turns=100, distance=200):
+        brain = SquadBrain(mode="hybrid")
+        mouse = SimpleNamespace(id="m", coins=coins, hp=hp, cheese=0,
+                                speed=5, max_coins=5, x=1, y=1, pos=(1, 1), cap=0)
+        world = SimpleNamespace(exit_cells={(2, 2)}, mice={"m": mouse},
+                                mouse_left_spawn={}, dist_to_center=lambda x, y: 200)
+        with patch("brain.full_known_bfs", return_value=({2 * STRIDE + 2: distance}, {})):
+            return brain._should_evacuate(world, mouse, turns)
+
+    def test_far_exit_deadline(self):
+        self.assertTrue(self.evaluate(turns=50, distance=200))
+
+    def test_healthy_partial_load_keeps_collecting(self):
+        self.assertFalse(self.evaluate())
+
+    def test_wounded_carrier_returns(self):
+        self.assertTrue(self.evaluate(hp=40))
+
+    def test_full_carrier_returns(self):
+        self.assertTrue(self.evaluate(coins=5))
+
+    def test_four_coin_carrier_keeps_heading_inward(self):
+        self.assertTrue(self.evaluate(coins=4))
+
+    def test_last_empty_mouse_can_evacuate(self):
+        self.assertTrue(self.evaluate(coins=0))
+
+
+class AdaptiveTests(unittest.TestCase):
+    def setUp(self):
+        self.brain = SquadBrain(mode="adaptive")
+        self.world = SimpleNamespace(
+            turn_no=20, expedition_start_turn=15,
+            exit_cells={(3, 2)}, mouse_left_spawn={}, dist_to_center=lambda x, y: 110 - x,
+            mice={str(i): SimpleNamespace(id=str(i), pos=(i, 2), x=i, y=2,
+                                         coins=0, hp=100, cheese=0, speed=5, cap=0)
+                  for i in range(5)},
+        )
+
+    def choose(self, turns=100, distance=60, threats=None):
+        with patch("brain.full_known_bfs", return_value=({2 * STRIDE + 3: distance}, {})):
+            return self.brain._select_couriers(self.world, turns, threats or {})
+
+    def test_empty_squad_stays_together(self):
+        self.assertEqual(self.choose(), set())
+
+    def test_scout_needs_safe_departure(self):
+        self.world.exit_cells.clear()
+        for mouse in self.world.mice.values():
+            mouse.boots = 0
+        self.world.mice["1"].boots = 1
+        self.assertEqual(self.brain._select_scout(self.world, 150, {}), "1")
+        self.assertEqual(self.brain._select_scout(self.world, 150, {"0": {}}), "1")
+        self.assertIsNone(self.brain._select_scout(self.world, 150, {mid: {} for mid in self.world.mice}))
+        self.brain.scout_id = "1"
+        self.world.mice.pop("4")
+        self.assertEqual(self.brain._select_scout(self.world, 150, {"0": {}}), "1")
+        self.assertIsNone(self.brain._select_scout(self.world, 150, {"1": {}}))
+        self.brain.courier_ids = {"2"}
+        self.assertIsNone(self.brain._select_scout(self.world, 150, {}))
+
+    def test_scout_can_depart_without_gear_after_opening(self):
+        self.world.exit_cells.clear()
+        self.world.turn_no = 30
+        for mouse in self.world.mice.values():
+            mouse.boots = 0
+        self.assertIsNotNone(self.brain._select_scout(self.world, 150, {}))
+
+    def test_one_courier_with_best_value(self):
+        self.world.mice["0"].coins = 4
+        self.world.mice["1"].coins = 5
+        self.assertEqual(self.choose(), {"1"})
+        self.assertEqual(self.choose(threats={"1": {}}), {"0"})
+
+    def test_final_delivery_uses_only_reachable_paths(self):
+        self.world.mice["0"].coins = 1
+        self.world.mice["1"].coins = 2
+        self.assertEqual(self.choose(turns=18), {"0", "1"})
+        self.assertEqual(self.choose(turns=10), set())
+
+    def test_unknown_exit_requires_inward_progress(self):
+        self.world.exit_cells.clear()
+        self.world.mice["0"].coins = 4
+        self.assertEqual(self.choose(), set())
+        with patch("brain.full_known_bfs", return_value=({2 * STRIDE + 12: 12}, {})):
+            self.assertEqual(self.brain._select_couriers(self.world, 100, {}), {"0"})
+
+    def test_last_healthy_carrier_can_recommit_to_delivery(self):
+        mouse = self.world.mice["0"]
+        mouse.coins = 5
+        mouse.hp = 75
+        self.world.mice = {mouse.id: mouse}
+        self.assertEqual(self.choose(), {mouse.id})
+        self.world.exit_cells.clear()
+        with patch("brain.full_known_bfs", return_value=({2 * STRIDE + 12: 12}, {})):
+            self.assertEqual(self.brain._select_couriers(self.world, 150, {}), {mouse.id})
+
+
+class LootTests(unittest.TestCase):
+    def test_coin_stack_and_bag_use_same_value_and_capacity(self):
+        brain = SquadBrain(mode="adaptive")
+        brain.scout_id = "scout"
+        mouse = SimpleNamespace(id="scout", hp=100, boots=0, armor=0, cap=0,
+                                belt=0, coins=4, max_coins=5, cheese=0, max_cheese=2)
+        ground = LootItem(x=1, y=2, kind="coin", amount=3)
+        bag = LootItem(x=1, y=2, kind="bag", bag_contents={"coins": 3})
+        self.assertEqual(brain._adaptive_loot_value(mouse, ground), 125)
+        self.assertEqual(brain._adaptive_loot_value(mouse, bag), 125)
+
+
+class CenterProbeTests(unittest.TestCase):
+    def test_center_uses_arena_size_before_circle_fit(self):
+        world = WorldState(round_id="test")
+        world.update({"roundId": "test", "turnNo": 1, "size": [823, 823]}, 1000.0)
+        self.assertEqual((world.center_x, world.center_y), (411, 411))
+        self.assertFalse(world.exit_cells)
+
+    def test_scout_targets_unvisited_center_without_confirmed_exit(self):
+        world = WorldState(round_id="test")
+        world.center_x, world.center_y, world.center_confidence = 12, 10, 30
+        for x in range(10, 13):
+            world._set_cell(x, 10, CELL)
+        first = 10 * STRIDE + 10
+        distances = {first: 0, first + 1: 1, first + 2: 2}
+        parents = {first + 1: first, first + 2: first + 1}
+        mouse = SimpleNamespace(id="scout", pos=(10, 10), speed=5, cap=0)
+        brain = SquadBrain(mode="adaptive")
+        self.assertEqual(brain._center_probe(world, mouse, distances, parents, set()),
+                         [(11, 10), (12, 10)])
+        world.visited[first + 2] = 1
+        self.assertEqual(brain._center_probe(world, mouse, distances, parents, set()), [(11, 10)])
+
+
+class TrapTests(unittest.TestCase):
+    def test_hatch_reactivates_six_turns_after_trigger_and_is_not_a_stop(self):
+        world = WorldState(round_id="test")
+        world.update({"roundId": "test", "turnNo": 11,
+                      "trapEvents": [{"type": "hatch", "position": [12, 10]}]}, 1000.0)
+        world.turn_no = 15
+        for x in (11, 12):
+            world._set_cell(x, 10, CELL)
+        mouse = SimpleNamespace(id="scout", pos=(10, 10), speed=5, cap=0)
+        brain = SquadBrain(mode="adaptive")
+        self.assertFalse(world.is_trap_active(12, 10))
+        self.assertEqual(brain._finalize_turn_path(world, mouse, [(11, 10), (12, 10)], set(), False),
+                         [(11, 10)])
+        world.turn_no = 16
+        self.assertTrue(world.is_trap_active(12, 10))
+
+    def test_ball_dodge_does_not_cross_another_danger_cell(self):
+        world = WorldState(round_id="test")
+        for x, y in ((10, 10), (11, 10), (12, 10), (10, 11)):
+            world._set_cell(x, y, CELL)
+        world.ball_danger_cells = {(10, 10), (11, 10)}
+        mouse = SimpleNamespace(id="scout", pos=(10, 10), speed=5, cap=0)
+        brain = SquadBrain(mode="adaptive")
+        self.assertEqual(brain._find_ball_dodge(world, mouse, {(10, 11)}), [])
+        self.assertEqual(brain._find_ball_dodge(world, mouse, set()), [(10, 11)])
+
+
+class SnapshotReplayTests(unittest.TestCase):
+    def test_adaptive_can_plan_from_captured_arenas(self):
+        snapshots = sorted(Path(__file__).with_name("logs").glob("snap_*.json"))
+        if not snapshots:
+            self.skipTest("No captured arenas")
+        for source in snapshots[:20]:
+            with self.subTest(snapshot=source.name):
+                arena = json.loads(source.read_bytes())
+                world = WorldState(round_id=arena["roundId"])
+                world.update(arena, 1000.0)
+                command = SquadBrain(mode="adaptive").decide(world, 1000.0)
+                self.assertEqual(command["roundId"], arena["roundId"])
+                self.assertEqual(command["turnNo"], arena["turnNo"])
+                ids = [mouse["id"] for mouse in command["mice"]]
+                self.assertEqual(len(ids), len(set(ids)))
+                self.assertTrue(set(ids).issubset(world.mice))
+
+
+if __name__ == "__main__":
+    unittest.main()

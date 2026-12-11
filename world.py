@@ -172,6 +172,7 @@ class WorldState:
         self.center_y: float = 456.0
         self.radius_est: float = 443.0
         self.center_confidence: float = 0.0
+        self.arena_size: tuple[int, int] | None = None
         self._outer_points: list[tuple[int, int]] = []
         self._last_circle_fit_cells: int = 0
         self.min_x: int = GRID_SIZE
@@ -240,6 +241,14 @@ class WorldState:
             self.max_y = y
 
     def update(self, data: dict[str, Any], now_ts: float) -> None:
+        size = data.get("size")
+        if self.arena_size is None and isinstance(size, (list, tuple)) and len(size) == 2:
+            width, height = size
+            if all(isinstance(n, int) and 1 < n <= GRID_SIZE for n in (width, height)):
+                self.arena_size = (width, height)
+                if self.center_confidence == 0:
+                    self.center_x, self.center_y = (width - 1) / 2, (height - 1) / 2
+                    self.radius_est = min(width, height) / 2
         turn_no = int(data.get("turnNo", 0))
         if self._prev_turn_ts is not None and turn_no > self._prev_turn_no:
             dt = now_ts - self._prev_turn_ts
@@ -372,7 +381,7 @@ class WorldState:
                     x=tx,
                     y=ty,
                     trap_type=ttype,
-                    disabled_until=turn_no + TRAP_DISABLE_TURNS,
+                    disabled_until=turn_no - 1 + TRAP_DISABLE_TURNS,
                 )
 
         # 4. Update cells & walls
@@ -609,6 +618,10 @@ class WorldState:
     def is_trap_active(self, x: int, y: int) -> bool:
         t = self.known_traps.get((x, y))
         return t is not None and self.turn_no >= t.disabled_until
+
+    def trap_reactivates_next_turn(self, x: int, y: int) -> bool:
+        trap = self.known_traps.get((x, y))
+        return trap is not None and trap.disabled_until == self.turn_no + 1
 
     def dist_to_center(self, x: int, y: int) -> float:
         return math.hypot(x - self.center_x, y - self.center_y)
