@@ -393,6 +393,13 @@ class WorldState:
         for w in data.get("walls") or []:
             wx, wy = int(w[0]), int(w[1])
             self._set_cell(wx, wy, WALL)
+        for ex, ey in data.get("evacuationCells") or []:
+            self._set_cell(ex, ey, EXIT)
+            self.visible_cells.add((ex, ey))
+        if self.exit_cells and self.center_confidence < 100:
+            self.center_x = sum(x for x, _ in self.exit_cells) / len(self.exit_cells)
+            self.center_y = sum(y for _, y in self.exit_cells) / len(self.exit_cells)
+            self.center_confidence = 100
 
         # 5. Update persistent loot: clear old remembered loot on currently visible cells, then add current
         if self.visible_cells:

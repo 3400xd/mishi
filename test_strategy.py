@@ -67,6 +67,9 @@ class AdaptiveTests(unittest.TestCase):
         self.brain.scout_id = "1"
         self.world.mice.pop("4")
         self.assertEqual(self.brain._select_scout(self.world, 150, {"0": {}}), "1")
+        replacement = self.brain._select_scout(self.world, 150, {"1": {}})
+        self.assertIn(replacement, {"0", "2", "3"})
+        self.world.mice.pop("3")
         self.assertIsNone(self.brain._select_scout(self.world, 150, {"1": {}}))
         self.brain.courier_ids = {"2"}
         self.assertIsNone(self.brain._select_scout(self.world, 150, {}))
@@ -97,6 +100,25 @@ class AdaptiveTests(unittest.TestCase):
         with patch("brain.full_known_bfs", return_value=({2 * STRIDE + 12: 12}, {})):
             self.assertEqual(self.brain._select_couriers(self.world, 100, {}), {"0"})
 
+    def test_partial_load_with_known_short_route(self):
+        self.world.mice.pop("4")
+        self.world.mice["0"].coins = 1
+        self.assertEqual(self.choose(distance=60), {"0"})
+        self.assertEqual(self.choose(distance=200), set())
+
+    def test_recall_requires_legal_squad_and_protects_cargo(self):
+        self.world.mice = dict(list(self.world.mice.items())[:3])
+        self.world.radius_est = 110
+        self.world.estimated_score = 80
+        self.world.expedition_lost = 3
+        for mouse in self.world.mice.values():
+            mouse.hp = 30
+        self.assertFalse(self.brain._should_recall(self.world, 250))
+        self.world.mice.pop("2")
+        self.assertTrue(self.brain._should_recall(self.world, 250))
+        self.world.mice["0"].coins = 1
+        self.assertFalse(self.brain._should_recall(self.world, 250))
+
     def test_last_healthy_carrier_can_recommit_to_delivery(self):
         mouse = self.world.mice["0"]
         mouse.coins = 5
@@ -106,6 +128,20 @@ class AdaptiveTests(unittest.TestCase):
         self.world.exit_cells.clear()
         with patch("brain.full_known_bfs", return_value=({2 * STRIDE + 12: 12}, {})):
             self.assertEqual(self.brain._select_couriers(self.world, 150, {}), {mouse.id})
+
+
+class CombatTests(unittest.TestCase):
+    def test_defender_accounts_for_distinct_attack_positions(self):
+        world = WorldState(round_id="fight")
+        # Two mice would both have to end directly to the left of ours.
+        directions = [("a", [8, 10], "right"), ("b", [7, 10], "right"), ("c", [12, 10], "left")]
+        world.update({"turnNo": 2, "mice": [{"id": "m", "position": [10, 10], "facing": "right"}],
+                      "enemy": [{"id": name, "position": pos, "facing": face}
+                                for name, pos, face in directions]}, 1000)
+        threat = SquadBrain()._assess_enemy_threats(world)["m"]
+        self.assertEqual(threat["max_dmg"], 70)
+        self.assertEqual(threat["front_dmg"], 60)
+        self.assertIn(threat["face_dir"], {"up", "down"})
 
 
 class LootTests(unittest.TestCase):
@@ -121,6 +157,20 @@ class LootTests(unittest.TestCase):
 
 
 class CenterProbeTests(unittest.TestCase):
+    def test_carrier_uses_exit_seen_before_fog_returns(self):
+        world = WorldState(round_id="new")
+        arena = {"roundId": "new", "turnNo": 20, "size": [21, 21],
+                 "cells": [[x, 10] for x in range(5, 12)],
+                 "evacuationCells": [[10, 10], [11, 10]],
+                 "mice": [{"id": "m", "position": [5, 10], "pocket": {"coins": 1}}]}
+        world.update(arena, 1000)
+        world.update({**arena, "turnNo": 21, "evacuationCells": [], "cells": [[5, 10]]}, 1001.5)
+        brain = SquadBrain(mode="adaptive")
+        move = brain.decide(world, 1001.5)["mice"][0]
+        self.assertEqual(move["path"][-1], [10, 10])
+        self.assertEqual(brain.mouse_roles["m"], "EVAC_EXIT")
+        self.assertEqual(world.exit_cells, {(10, 10), (11, 10)})
+
     def test_center_uses_arena_size_before_circle_fit(self):
         world = WorldState(round_id="test")
         world.update({"roundId": "test", "turnNo": 1, "size": [823, 823]}, 1000.0)

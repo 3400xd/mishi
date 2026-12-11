@@ -317,20 +317,24 @@ class SquadBrain:
 
     def _select_scout(self, world: WorldState, turns_left: int,
                       threats: dict[str, dict[str, Any]]) -> str | None:
-        if self.courier_ids or world.exit_cells or turns_left < 100:
+        if self.courier_ids or turns_left < 100:
+            return None
+        # Once the exit is mapped, the scout can collect visible coins nearby.
+        if world.exit_cells and not any(
+            (item.kind == "coin" or (item.bag_contents or {}).get("coins", 0) > 0)
+            and world.dist_to_center(item.x, item.y) <= 35
+            for item in world.loot.values()
+        ):
             return None
         current = world.mice.get(self.scout_id)
         if current is not None and current.id not in threats and (current.hp > 75 or current.cap or current.cheese):
             return current.id
-        if len(world.mice) != 5:
-            return None
-        if any(self._is_in_spawn(world, m) for m in world.mice.values()):
+        # A replacement scout still leaves at least three mice together.
+        if len(world.mice) < 4:
             return None
         candidates = [m for m in world.mice.values()
-                      if m.id not in threats
+                      if not self._is_in_spawn(world, m) and m.id not in threats
                       and m.hp >= 75 and (m.hp > 75 or m.cap or m.cheese)
-                      and (m.boots or m.cap or m.cheese
-                                         or world.turn_no - world.expedition_start_turn >= 12)
                       and world.dist_to_center(m.x, m.y) * 1.8 / max(1, m.speed) + 50 < turns_left]
         if not candidates:
             return None
@@ -350,7 +354,7 @@ class SquadBrain:
             if not world.exit_cells and m.coins < 4 and not committed:
                 continue
             distances, _ = full_known_bfs(world, m.pos, allow_spawn=False,
-                                           avoid_balls=True, avoid_traps=(m.cap == 0))
+                                           avoid_balls=True, avoid_traps=True)
             known_distance = min((distances.get(y * STRIDE + x, math.inf)
                                   for x, y in world.exit_cells), default=math.inf)
             speed = max(1, m.speed)
@@ -362,9 +366,9 @@ class SquadBrain:
                     late_deliveries.add(m.id)
                     continue
                 wounded = m.hp <= 50 and not m.cheese
-                if not (committed or m.coins >= 4 or travel_turns <= 6 or wounded):
-                    continue
-                if len(world.mice) < 5 and not committed and travel_turns > 6 and m.coins < 4:
+                # Cash a partial load if the known trip earns at least one
+                # gross point per turn for this mouse alone.
+                if not (committed or m.coins >= 4 or travel_turns <= 1 + 15 * m.coins or wounded):
                     continue
             else:
                 if len(world.mice) < 5 and not committed and not last_loaded_mouse and (m.coins < 4 or (m.hp <= 50 and not (m.cap or m.cheese))):
@@ -430,11 +434,19 @@ class SquadBrain:
 
     def _should_recall(self, world: WorldState, turns_left: int) -> bool:
         n = len(world.mice)
-        if n == 0 or n > 3 or turns_left < 95:
+        if n == 0 or n > 2 or turns_left < 95:
             return False
         if any(m.coins for m in world.mice.values()):
             return False
         penalty = math.ceil(world.estimated_score * 0.005 * (world.expedition_lost + n))
+        if self.mode == "adaptive":
+            # Keep deep survivors: their revealed path can enable the next expedition.
+            on_outer_ring = all(
+                world.dist_to_center(m.x, m.y) >= world.radius_est * 0.8
+                for m in world.mice.values()
+            )
+            if on_outer_ring and penalty <= 4 and turns_left >= 150:
+                return True
         # In wolfpack mode, fighting 2v5 with <= 2 mice cuts kill rate by 65%; recall for 5 fresh mice if no free kill right here!
         if self.mode == "wolfpack" and n <= 2 and penalty <= 4:
             free_kill_here = any(
@@ -461,9 +473,7 @@ class SquadBrain:
         for m in world.mice.values():
             if m.immunity_turns > 0:
                 continue
-            max_single = 0
-            total_possible = 0
-            worst_enemy: EnemyState | None = None
+            incoming = set()
             for e in world.enemies.values():
                 if e.dash_cooldown > 0:
                     continue
@@ -473,21 +483,17 @@ class SquadBrain:
                 pre = (m.x - efx, m.y - efy)
                 md = abs(e.x - pre[0]) + abs(e.y - pre[1])
                 erange = e.boosted_dash_range if e.cheese >= 1 else e.max_dash_range
-                if md <= erange:
-                    dmg = self._dash_damage(e.facing, m.facing)
-                    total_possible += dmg
-                    if dmg > max_single:
-                        max_single = dmg
-                        worst_enemy = e
-            if worst_enemy is not None:
-                best_face = OPPOSITE_DIR.get(worst_enemy.facing, m.facing)
-                front_dmg = total_possible - max_single + 20
+                if md <= erange and world.cell_type(*pre) != WALL:
+                    # Two attackers facing the same way need the same final cell.
+                    incoming.add(e.facing)
+            if incoming:
+                damage = {face: sum(self._dash_damage(direction, face) for direction in incoming)
+                          for face in DIRS}
+                best_face = min(DIRS, key=lambda face: (damage[face], face != m.facing))
                 threats[m.id] = {
-                    "max_dmg": total_possible,
-                    "single_dmg": max_single,
-                    "front_dmg": front_dmg,
+                    "max_dmg": damage[m.facing],
+                    "front_dmg": damage[best_face],
                     "face_dir": best_face,
-                    "enemy": worst_enemy,
                 }
         return threats
 
@@ -1239,6 +1245,8 @@ class SquadBrain:
             best_exit: tuple[int, int] | None = None
             best_ed = 10**9
             for ex, ey in world.exit_cells:
+                if (ex, ey) in reserved_ends:
+                    continue
                 ed = dist_idx.get(ey * STRIDE + ex)
                 if ed is not None and ed < best_ed:
                     best_ed = ed
@@ -1254,8 +1262,7 @@ class SquadBrain:
                         "EVAC_EXIT",
                     )
 
-        # The documented arena response does not label the exit. Probe the
-        # estimated center before waiting for an already-confirmed exit cell.
+        # Until the exit is in sight, explore around the estimated center.
         if cautious and not world.exit_cells:
             probe = self._center_probe(world, m, dist_idx, parent_idx, reserved_ends)
             if probe:
@@ -1453,7 +1460,7 @@ class SquadBrain:
                 break
             clipped.append(nxt)
             prev = nxt
-            if ct == EXIT:
+            if ct == EXIT and nxt not in reserved_ends:
                 break
             if stop_for_loot and nxt not in reserved_ends:
                 if self._cell_has_wanted_loot(world, m, nxt):
