@@ -22,3 +22,5 @@ uv pip install --python .venv\Scripts\python.exe httpx orjson numpy scipy aiohtt
 # Auto mode (plays test rounds and automatically switches to prod finals on start!)
 .\.venv\Scripts\python.exe bot.py --env auto --mode wolfpack --port 8765
 ```
+
+Проект создали Новиков и ювелирный магазин.
