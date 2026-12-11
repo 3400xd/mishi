@@ -605,6 +605,48 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         self.assertEqual(w0_cmd.get("target"), "e1")
         self.assertEqual(brain.mouse_roles["w0"], "DASH_KILL")
 
+    def test_unseen_rear_enemy_from_prev_turn_triggers_defend_turn(self):
+        world = WorldState(round_id="r_blind")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, 411] for x in range(795, 815)]
+        # Turn 50: enemy e1 visible behind w0 at (800, 411)
+        world.update({
+            "roundId": "r_blind",
+            "turnNo": 50,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [806, 411], "facing": "right", "hp": 50, "speed": 5, "dashCooldown": 0},
+                {"id": "w1", "position": [810, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+                {"id": "w2", "position": [811, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "t1", "position": [800, 411], "facing": "right", "hp": 100,
+                 "speed": 5, "dashCooldown": 0},
+            ],
+        }, 1000.0)
+        # Turn 51: e1 is now in w0's 180-deg blind spot (absent from arena["enemy"]!)
+        world.update({
+            "roundId": "r_blind",
+            "turnNo": 51,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [806, 411], "facing": "right", "hp": 50, "speed": 5, "dashCooldown": 0},
+                {"id": "w1", "position": [810, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+                {"id": "w2", "position": [811, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+            ],
+            "enemy": [],
+        }, 1001.5)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        cmd = brain.decide(world, 1001.5)
+        self.assertEqual(brain.mouse_roles["w0"], "DEFEND_TURN")
+        w0_cmd = next(c for c in cmd["mice"] if c["id"] == "w0")
+        self.assertEqual(w0_cmd["facing"], "left")
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):

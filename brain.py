@@ -666,6 +666,14 @@ class SquadBrain:
 
     def _assess_enemy_threats(self, world: WorldState) -> dict[str, dict[str, Any]]:
         threats: dict[str, dict[str, Any]] = {}
+        # Include both currently visible enemies AND enemies seen 1 turn ago that just
+        # slipped into our rear 180-deg blind spot (prevents invisible 50-HP backstabs!).
+        enemy_mem = getattr(world, "enemy_memory", None) or {}
+        turn_no = getattr(world, "turn_no", 0)
+        recent_unseen = [
+            e for eid, e in enemy_mem.items()
+            if eid not in world.enemies and (turn_no - e.last_seen_turn) == 1
+        ]
         for m in world.mice.values():
             if m.immunity_turns > 0:
                 continue
@@ -682,6 +690,22 @@ class SquadBrain:
                 if md <= erange and world.cell_type(*pre) != WALL:
                     # Two attackers facing the same way need the same final cell.
                     incoming.add(e.facing)
+            for e in recent_unseen:
+                if e.dash_cooldown > 1:
+                    continue
+                # An unseen enemy from 1 turn ago could have walked up to e.speed cells toward us
+                # and be facing us from behind right now!
+                dx_m = m.x - e.x
+                dy_m = m.y - e.y
+                md = abs(dx_m) + abs(dy_m)
+                erange = (e.boosted_dash_range if e.cheese >= 1 else e.max_dash_range) + e.speed
+                if md <= erange and md > 0:
+                    # Infer most likely attack direction from enemy's last known position toward us
+                    if abs(dx_m) >= abs(dy_m):
+                        atk_dir = "right" if dx_m > 0 else "left"
+                    else:
+                        atk_dir = "down" if dy_m > 0 else "up"
+                    incoming.add(atk_dir)
             if incoming:
                 damage = {face: sum(self._dash_damage(direction, face) for direction in incoming)
                           for face in DIRS}
@@ -766,7 +790,7 @@ class SquadBrain:
         used_mice: set[str] = set()
 
         def enemy_priority(e: EnemyState) -> float:
-            low_hp_bonus = 140.0 if (e.hp <= 50 and e.armor == 0) else (70.0 if e.hp <= 80 else 0.0)
+            low_hp_bonus = 220.0 if (e.hp <= 50 and e.armor == 0) else (85.0 if e.hp <= 80 else 0.0)
             return (
                 low_hp_bonus
                 + 25.0 * e.boots
@@ -1188,6 +1212,7 @@ class SquadBrain:
         dist_idx: dict[int, int],
         parent_idx: dict[int, int],
         reserved_ends: set[tuple[int, int]],
+        pack_anchor: tuple[float, float] | None = None,
     ) -> tuple[dict[str, Any], list[tuple[int, int]], str] | None:
         if not world.enemies or m.immunity_turns > 0:
             return None
@@ -1221,6 +1246,20 @@ class SquadBrain:
         if not wounded_kite and not outnumbered_kite:
             return None
 
+        # Pull retreating wounded mice TOWARD healthy teammates so they never isolate themselves
+        # 25+ cells away from the squad, and lure pursuing enemies into our 5-mouse crossfire!
+        healthy_allies = [
+            om for om in world.mice.values()
+            if om.id != m.id and om.hp >= 65
+        ]
+        if healthy_allies:
+            rally_x = sum(om.x for om in healthy_allies) / len(healthy_allies)
+            rally_y = sum(om.y for om in healthy_allies) / len(healthy_allies)
+        elif pack_anchor is not None:
+            rally_x, rally_y = pack_anchor
+        else:
+            rally_x, rally_y = float(m.x), float(m.y)
+
         R = world.radius_est
         best_pos: tuple[int, int] | None = None
         best_prev: tuple[int, int] | None = None
@@ -1235,6 +1274,7 @@ class SquadBrain:
                 continue
             closest_e = min(close_enemies, key=lambda e: abs(e.x - px) + abs(e.y - py))
             min_ed = abs(closest_e.x - px) + abs(closest_e.y - py)
+            rally_dist = math.hypot(px - rally_x, py - rally_y)
             # Check all 4 approach neighbors so retreating mice don't expose their back at <= 11 cells!
             for ndx, ndy in NEIGHBORS:
                 nx, ny = px + ndx, py + ndy
@@ -1250,7 +1290,7 @@ class SquadBrain:
                         face_bonus = -6.0  # avoid exposing 50-dmg back!
                     elif end_facing == OPPOSITE_DIR.get(closest_e.facing):
                         face_bonus = 4.0   # face enemy (20-dmg front!)
-                sc = min_ed * 3.0 + (nd + 1) * 0.5 + face_bonus
+                sc = min_ed * 3.0 + (nd + 1) * 0.5 + face_bonus - rally_dist * 0.65
                 if sc > best_sc:
                     best_sc = sc
                     best_pos = (px, py)
@@ -1286,8 +1326,8 @@ class SquadBrain:
         """
         R = world.radius_est
 
-        # 0) Anti-death kite if crippled (<= 30 HP) right next to armed enemies!
-        kite = self._plan_kite_retreat(world, m, dist_idx, parent_idx, reserved_ends)
+        # 0) Anti-death kite if crippled right next to armed enemies (retreat toward healthy squadmates!)
+        kite = self._plan_kite_retreat(world, m, dist_idx, parent_idx, reserved_ends, pack_anchor)
         if kite is not None:
             return kite
 
@@ -1478,16 +1518,21 @@ class SquadBrain:
                     "WING_ALPHA" if wing_dir > 0 else "WING_BETA",
                 )
 
-        # Fallback: rejoin outer ring if pushed inside
+        # Fallback: rejoin outer ring if pushed inside — spread across distinct lanes so 5 mice
+        # don't pile into the same cell and trigger a 5-way collision cascade!
         best_out: tuple[int, int] | None = None
-        best_r = -1.0
+        best_out_sc = -1e18
+        r_target = R - 2.0 - (lane_idx % 5) * 1.3
         for idx, d in dist_idx.items():
             if d == 0 or d > 85:
                 continue
             px, py = idx % STRIDE, idx // STRIDE
+            if (px, py) in reserved_ends:
+                continue
             dc = world.dist_to_center(px, py)
-            if dc > best_r:
-                best_r = dc
+            sc = dc * 2.0 - abs(dc - r_target) * 1.5 - d * 0.25
+            if sc > best_out_sc:
+                best_out_sc = sc
                 best_out = (px, py)
         if best_out is not None:
             full_path = reconstruct_idx_path(parent_idx, m.pos, best_out)

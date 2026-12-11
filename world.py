@@ -348,6 +348,11 @@ class WorldState:
                     elif self.own_spawn_center is not None:
                         if math.hypot(ms.x - self.own_spawn_center[0], ms.y - self.own_spawn_center[1]) > 7.5:
                             self.mouse_left_spawn[mid] = True
+                        else:
+                            # Still inside spawn room before immunity: mark cell as SPAWN so we never
+                            # try to cut back through our own spawn wall after leaving!
+                            self.own_spawn_cells.add((ms.x, ms.y))
+                            self._set_cell(ms.x, ms.y, SPAWN)
 
         # 2. Parse last turn moves (detect spawn walls, evacuations, deaths, invalids)
         self.last_moves = data.get("moves") or []
