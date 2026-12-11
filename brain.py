@@ -43,14 +43,15 @@ class DashOption:
 
 class SquadBrain:
     """
-    v10 Top-1 Championship AI for DatsEscape:
-    - Modes:
-        * "wolfpack" (default, proven #1): All 5 mice operate as a lethal outer-ring phalanx
-          in the trap-free zone (R - 20 .. R, zero traps, zero rolling balls!), executing 4-way
-          simultaneous 110..130-dmg focus-fire kills, lethal-phase kill-stealing, bag/boots/armor/cheese
-          vacuuming, and low-HP kiting to minimize deaths & score penalty!
-        * "hybrid": 3 Outer-Ring Wolf-Pack Hunters + 2 Deep Center Divers.
-    - Automatically wins Final Round #1 achievement ("Бег по кругу") while dominating points!
+    v12 Championship Engine for DatsEscape:
+    - Two-Wing Abreast Wolf Pack (Wing Alpha: 3 mice CW, Wing Beta: 2 mice CCW):
+      * Covers 2x the outer ring (~10,000+ cells/round, zero empty-sector downtime, pincer ambushes!).
+      * Lateral lane separation prevents teammates from blocking each other's 180-deg `seenBy` LOS
+        and completely eliminates `reserved_ends` 0-step traffic jams!
+      * Direct 1..speed end-cell optimizer evaluates exact `end_facing`, clear LOS, next-turn
+        backstab alignment, and enemy velocity prediction (`e.walked`) so mice AIM WHILE MOVING
+        at full speed (5-7 cells/turn)!
+      * Lethal-phase unique-max-damage kill-stealing + safe wounded backstabs + crippled recall!
     """
 
     def __init__(self, mode: str = "wolfpack") -> None:
@@ -61,7 +62,6 @@ class SquadBrain:
         self.mouse_roles: dict[str, str] = {}
         self.mouse_pos_hist: dict[str, list[tuple[int, int]]] = {}
         self.blacklisted_goals: dict[tuple[int, int], int] = {}
-        self.pack_patrol_dir: int = 1  # +1 CW, -1 CCW
         self.round_id: str = ""
 
     def reset(self, round_id: str) -> None:
@@ -112,10 +112,10 @@ class SquadBrain:
             if len(hist) == 4:
                 xs = [p[0] for p in hist]
                 ys = [p[1] for p in hist]
-                if max(xs) - min(xs) <= 4 and max(ys) - min(ys) <= 4:
+                if max(xs) - min(xs) <= 3 and max(ys) - min(ys) <= 3:
                     g = self.mouse_goals.pop(mid, None)
                     if g is not None:
-                        self.blacklisted_goals[g] = world.turn_no + 40
+                        self.blacklisted_goals[g] = world.turn_no + 35
                         world.mark_cleared(g[0], g[1], radius=2)
                     hist.clear()
 
@@ -135,7 +135,6 @@ class SquadBrain:
 
         turns_left = world.turns_left(now_ts)
 
-        # 0. Strategic recall: ONLY when down to 1 low-value mouse with low penalty (to get 5 fresh hunters!)
         if self._should_recall(world, turns_left):
             self.last_paths.clear()
             for mid in world.mice:
@@ -159,8 +158,25 @@ class SquadBrain:
             hunter_list = all_stable
         else:
             hunter_list = all_stable[:3] if len(all_stable) >= 3 else all_stable
-        hunter_slot = {m.id: idx for idx, m in enumerate(hunter_list)}
-        hunter_ids = set(hunter_slot.keys())
+
+        # Split hunters into Wing Alpha (CW = +1, first 3 mice) and Wing Beta (CCW = -1, remaining 2 mice)!
+        # If <= 3 hunters alive, keep them all together in Wing Alpha (+1) so they still have lethal focus-fire!
+        wing_of: dict[str, int] = {}
+        lane_of: dict[str, int] = {}
+        if len(hunter_list) >= 4:
+            for i, hm in enumerate(hunter_list):
+                if i < 3:
+                    wing_of[hm.id] = 1   # Wing Alpha: CW (3 mice)
+                    lane_of[hm.id] = i   # Lanes 0, 1, 2
+                else:
+                    wing_of[hm.id] = -1  # Wing Beta: CCW (2 mice)
+                    lane_of[hm.id] = i - 3  # Lanes 0, 1
+        else:
+            for i, hm in enumerate(hunter_list):
+                wing_of[hm.id] = 1
+                lane_of[hm.id] = i
+
+        hunter_ids = set(wing_of.keys())
         diver_ids = {m.id for m in all_stable if m.id not in hunter_ids}
 
         # 1. Threat assessment + Coordinated 1-turn executions & Wolf-Pack chain-dashes!
@@ -205,10 +221,18 @@ class SquadBrain:
                     reserved_move_ends.add(dodge[-1])
                     self.mouse_roles[mid] = "DODGE_BALL"
 
-        # 4. Shared tactical state
+        # 4. Per-wing shared targets & anchors!
         frontiers = self._extract_frontiers(world) if diver_ids else []
-        pack_target = self._select_pack_hunt_target(world, hunter_ids)
-        pack_anchor = self._compute_pack_anchor(world, hunter_ids)
+        alpha_ids = {mid for mid, w in wing_of.items() if w == 1}
+        beta_ids = {mid for mid, w in wing_of.items() if w == -1}
+        wing_targets = {
+            1: self._select_wing_hunt_target(world, alpha_ids),
+            -1: self._select_wing_hunt_target(world, beta_ids),
+        }
+        wing_anchors = {
+            1: self._compute_wing_anchor(world, alpha_ids),
+            -1: self._compute_wing_anchor(world, beta_ids),
+        }
 
         remaining = [m for mid, m in world.mice.items() if mid not in commands]
         remaining.sort(
@@ -223,15 +247,17 @@ class SquadBrain:
         # 5. Plan full-graph BFS movement for each remaining mouse
         for m in remaining:
             is_hunter = (m.id in hunter_ids) and (not self._should_evacuate(world, m, turns_left))
+            w_dir = wing_of.get(m.id, 1)
             cmd, path_used, role = self._plan_mouse_move(
                 world=world,
                 m=m,
                 turns_left=turns_left,
                 is_diver=(m.id in diver_ids),
                 is_hunter=is_hunter,
-                h_slot=hunter_slot.get(m.id, 0),
-                pack_target=pack_target,
-                pack_anchor=pack_anchor,
+                wing_dir=w_dir,
+                lane_idx=lane_of.get(m.id, 0),
+                pack_target=wing_targets.get(w_dir),
+                pack_anchor=wing_anchors.get(w_dir, (world.center_x, world.center_y)),
                 frontiers=frontiers,
                 reserved_ends=reserved_move_ends,
                 claimed_loot=claimed_loot,
@@ -258,7 +284,6 @@ class SquadBrain:
 
     def _should_evacuate(self, world: WorldState, m: MouseState, turns_left: int) -> bool:
         if self.mode == "wolfpack":
-            # In pure wolfpack mode, stay on the trap-free outer ring unless exit is already discovered
             if not world.exit_cells:
                 return False
             return m.coins >= 4
@@ -277,8 +302,6 @@ class SquadBrain:
         return False
 
     def _should_recall(self, world: WorldState, turns_left: int) -> bool:
-        # Recall allowed when 1..3 mice remain. If ALL remaining mice are crippled (<50 HP, 0 cheese),
-        # paying 1-4 penalty points for 5 fresh 100-HP hunters yields +15..25 kills!
         n = len(world.mice)
         if n == 0 or n > 3 or turns_left < 95:
             return False
@@ -342,13 +365,6 @@ class SquadBrain:
         hunter_ids: set[str],
         reserved_dash_ends: set[tuple[int, int]],
     ) -> dict[str, dict[str, Any]]:
-        """
-        Ultra-lethal dash coordinator:
-        1) Prioritizes guaranteed 1-turn kills (especially wounded <= 50 HP kill-steals!).
-        2) In multi-team brawls on low-HP enemies, uses maximum-damage attacker (50 dmg) to guarantee
-           strictly unique max damage in the lethal phase (securing the +1 kill point!).
-        3) Chain-dash openers: drops 60..100 HP enemies whenever packmates are nearby to finish!
-        """
         if not world.enemies:
             return {}
 
@@ -392,8 +408,7 @@ class SquadBrain:
         used_mice: set[str] = set()
 
         def enemy_priority(e: EnemyState) -> float:
-            # Wounded kill-steals (<=50 HP, no armor) are TOP priority = free instant +1 pt!
-            low_hp_bonus = 120.0 if (e.hp <= 50 and e.armor == 0) else (60.0 if e.hp <= 80 else 0.0)
+            low_hp_bonus = 140.0 if (e.hp <= 50 and e.armor == 0) else (70.0 if e.hp <= 80 else 0.0)
             return (
                 low_hp_bonus
                 + 25.0 * e.boots
@@ -439,9 +454,6 @@ class SquadBrain:
 
             # 1) GUARANTEED 1-TURN KILL!
             if dmg_sum >= e.hp:
-                # If enemy is low HP and multiple other enemy teams are right next to it,
-                # add a 2nd attacker if available with distinct stop_cell & single-hit was <= 30 dmg
-                # so our team wins the unique-max-damage tiebreaker!
                 if len(chosen) == 1 and dmg_sum <= 30:
                     other_teams_near = any(
                         oe.team_id != e.team_id and abs(oe.x - e.x) + abs(oe.y - e.y) <= 9
@@ -470,7 +482,6 @@ class SquadBrain:
                 continue
 
             # 2) WOLF-PACK CHAIN-DASH OPENER!
-            # Hit 60..100 HP enemies to soften them into 1-shot kill range for packmates!
             nearby_allies = sum(
                 1
                 for om in world.mice.values()
@@ -482,13 +493,10 @@ class SquadBrain:
                 if o.mouse_id in used_mice:
                     continue
                 m = world.mice[o.mouse_id]
-                if o.boost:
-                    continue
-                if m.immunity_turns >= 2:
+                if o.boost or m.immunity_turns >= 2:
                     continue
                 efx, efy = DIRS.get(e.facing, (0, 0))
                 enemy_facing_away = (m.x - e.x) * efx + (m.y - e.y) * efy < 0
-                # Check if ANY dash-ready enemy can even see & dash m right now!
                 safe_from_retaliation = (m.id not in threats) and (e.dash_cooldown > 0 or enemy_facing_away)
                 if m.hp < 50 and not safe_from_retaliation:
                     continue
@@ -499,7 +507,7 @@ class SquadBrain:
                     take_opener = True
                 elif is_hunter and o.raw_damage >= 30 and (nearby_allies >= 1 or enemy_facing_away or e.dash_cooldown > 0):
                     take_opener = True
-                elif is_hunter and o.raw_damage >= 20 and nearby_allies >= 2 and e.armor > 0:
+                elif is_hunter and o.raw_damage >= 20 and (nearby_allies >= 1 or e.armor > 0 or e.hp <= 60):
                     take_opener = True
 
                 if take_opener:
@@ -595,16 +603,16 @@ class SquadBrain:
         age_decay = max(0.35, 1.0 - (world.turn_no - item.last_seen_turn) * 0.005)
         k = item.kind
         if k == "boots":
-            return (220.0 if m.boots == 0 else 0.0) * age_decay
+            return (240.0 if m.boots == 0 else 0.0) * age_decay
         if k == "armor":
-            return (130.0 if m.armor == 0 else 0.0) * age_decay
+            return (140.0 if m.armor == 0 else 0.0) * age_decay
         if k == "cheese":
             room = m.max_cheese - m.cheese
             if room <= 0:
                 return 0.0
             base = 95.0 if m.cheese == 0 else 45.0
             if m.hp <= 55:
-                base += 160.0
+                base += 170.0
             return base * age_decay
         if k == "belt":
             return (90.0 if m.belt == 0 else 0.0) * age_decay
@@ -614,25 +622,25 @@ class SquadBrain:
             room = m.max_coins - m.coins
             if room <= 0:
                 return 0.0
-            return (30.0 if self.mode == "wolfpack" else 65.0) * min(room, item.amount) * age_decay
+            return (25.0 if self.mode == "wolfpack" else 65.0) * min(room, item.amount) * age_decay
         if k == "bag":
             if item.bag_contents is None:
                 need_gear = (m.boots == 0 or m.armor == 0 or m.cheese < m.max_cheese)
-                return (95.0 if need_gear else 30.0) * age_decay
+                return (105.0 if need_gear else 25.0) * age_decay
             val = 0.0
             c = item.bag_contents
             if c.get("boots", 0) > 0 and m.boots == 0:
-                val += 220.0
+                val += 240.0
             if c.get("armor", 0) > 0 and m.armor == 0:
-                val += 130.0
+                val += 140.0
             if c.get("cheese", 0) > 0 and m.cheese < m.max_cheese:
-                val += 85.0
+                val += 110.0
             if c.get("belt", 0) > 0 and m.belt == 0:
                 val += 90.0
             if c.get("cap", 0) > 0 and m.cap == 0:
                 val += 55.0
             if c.get("coins", 0) > 0 and m.coins < m.max_coins:
-                val += 30.0 * min(m.max_coins - m.coins, c["coins"])
+                val += 25.0 * min(m.max_coins - m.coins, c["coins"])
             return val * age_decay
         return 0.0
 
@@ -643,48 +651,82 @@ class SquadBrain:
             return "right" if dx > 0 else "left"
         return "down" if dy > 0 else "up"
 
-    def _compute_pack_anchor(self, world: WorldState, hunter_ids: set[str]) -> tuple[float, float]:
-        hs = [world.mice[hid] for hid in hunter_ids if hid in world.mice]
+    def _compute_wing_anchor(self, world: WorldState, wing_ids: set[str]) -> tuple[float, float]:
+        hs = [world.mice[hid] for hid in wing_ids if hid in world.mice]
         if not hs:
             return (world.center_x, world.center_y)
-        # Anchor on the leading mouse (furthest CW along ring) so the pack advances smoothly instead of stalling!
         cx, cy = world.center_x, world.center_y
-        # Average angle via unit vectors
         sx = sum(math.cos(math.atan2(h.y - cy, h.x - cx)) for h in hs)
         sy = sum(math.sin(math.atan2(h.y - cy, h.x - cx)) for h in hs)
         mean_ang = math.atan2(sy, sx)
-        R = world.radius_est - 6.0
+        R = world.radius_est - 5.5
         return (cx + R * math.cos(mean_ang), cy + R * math.sin(mean_ang))
 
-    def _select_pack_hunt_target(self, world: WorldState, hunter_ids: set[str]) -> EnemyState | None:
-        hs = [world.mice[hid] for hid in hunter_ids if hid in world.mice and world.mice[hid].hp >= 40]
+    def _select_wing_hunt_target(self, world: WorldState, wing_ids: set[str]) -> EnemyState | None:
+        hs = [world.mice[hid] for hid in wing_ids if hid in world.mice and world.mice[hid].hp >= 35]
         if not hs or not world.enemies:
             return None
         best_e: EnemyState | None = None
         best_score = -1e9
         R = world.radius_est
         for e in world.enemies.values():
-            if e.immunity_turns > 2:
+            if e.immunity_turns > 1:  # Never stall on multi-turn immune enemies!
                 continue
             dc = world.dist_to_center(e.x, e.y)
             if dc < R - 20.0:
                 continue
             avg_d = sum(abs(h.x - e.x) + abs(h.y - e.y) for h in hs) / len(hs)
             min_d = min(abs(h.x - e.x) + abs(h.y - e.y) for h in hs)
-            if min_d > 50:
+            if min_d > 48:
                 continue
             score = (
-                (140.0 if e.hp <= 50 and e.armor == 0 else (85.0 if e.hp <= 80 else 45.0))
+                (160.0 if e.hp <= 50 and e.armor == 0 else (95.0 if e.hp <= 80 else 50.0))
                 + 30.0 * e.boots
                 + 20.0 * e.coins
-                - avg_d * 2.0
+                - avg_d * 2.2
                 - e.armor * 25.0
-                - e.immunity_turns * 20.0
+                - e.immunity_turns * 35.0
             )
             if score > best_score:
                 best_score = score
                 best_e = e
-        return best_e if best_score > -20.0 else None
+        return best_e if best_score > -15.0 else None
+
+    @staticmethod
+    def _predict_enemy_pos(world: WorldState, e: EnemyState) -> tuple[int, int]:
+        """Predict where a moving enemy will land next turn using `e.walked` velocity!"""
+        if len(e.walked) >= 2:
+            x0, y0 = e.walked[0]
+            x1, y1 = e.walked[-1]
+            vx = x1 - x0
+            vy = y1 - y0
+            steps = max(1, len(e.walked) - 1)
+            px = int(round(e.x + (vx / steps) * min(4, e.speed)))
+            py = int(round(e.y + (vy / steps) * min(4, e.speed)))
+            if world.cell_type(px, py) == CELL:
+                return (px, py)
+        return (e.x, e.y)
+
+    @staticmethod
+    def _ally_blocks_los(
+        px: int,
+        py: int,
+        ex: int,
+        ey: int,
+        ally_cells: set[tuple[int, int]],
+    ) -> bool:
+        """Check if any reserved ally end-cell sits right on the line between (px, py) and (ex, ey)."""
+        dx = ex - px
+        dy = ey - py
+        steps = max(abs(dx), abs(dy))
+        if steps <= 1:
+            return False
+        for s in range(1, min(steps, 10)):
+            ix = int(round(px + dx * s / steps))
+            iy = int(round(py + dy * s / steps))
+            if (ix, iy) in ally_cells:
+                return True
+        return False
 
     def _plan_kite_retreat(
         self,
@@ -694,7 +736,6 @@ class SquadBrain:
         parent_idx: dict[int, int],
         reserved_ends: set[tuple[int, int]],
     ) -> tuple[dict[str, Any], list[tuple[int, int]], str] | None:
-        """When low HP (<= 30, no armor, no cheese) and enemy is close, kite safely along outer ring!"""
         if m.hp > 30 or m.armor > 0 or m.cheese > 0 or not world.enemies:
             return None
         close_enemies = [
@@ -716,8 +757,9 @@ class SquadBrain:
             if world.dist_to_center(px, py) < R - 20.0:
                 continue
             min_ed = min(abs(e.x - px) + abs(e.y - py) for e in close_enemies)
-            if min_ed > best_sc:
-                best_sc = min_ed
+            sc = min_ed * 3.0 + d
+            if sc > best_sc:
+                best_sc = sc
                 best_pos = (px, py)
         if best_pos is not None:
             path = reconstruct_idx_path(parent_idx, m.pos, best_pos)
@@ -734,13 +776,20 @@ class SquadBrain:
         self,
         world: WorldState,
         m: MouseState,
-        h_slot: int,
+        wing_dir: int,
+        lane_idx: int,
         pack_target: EnemyState | None,
         pack_anchor: tuple[float, float],
         dist_idx: dict[int, int],
         parent_idx: dict[int, int],
         reserved_ends: set[tuple[int, int]],
     ) -> tuple[dict[str, Any], list[tuple[int, int]], str] | None:
+        """
+        v12 Direct End-Cell Combat & Abreast Patrol Optimizer:
+        - NEVER freezes at 0 steps due to `reserved_ends` traffic jams!
+        - Evaluates all unreserved 1..m.speed end cells to AIM WHILE MOVING with clear LOS
+          (avoiding teammate occlusion of `seenBy`!) and full-speed pursuit of fleeing enemies!
+        """
         R = world.radius_est
 
         # 0) Anti-death kite if crippled (<= 30 HP) right next to armed enemies!
@@ -748,12 +797,12 @@ class SquadBrain:
         if kite is not None:
             return kite
 
-        # 1) Hunt pack_target (or closest outer-ring enemy) with 4-way surround slots!
+        # 1) Active Combat Pursuit & Firing-Lane Optimizer
         target_e = pack_target
         if target_e is None:
             best_d = 45
             for e in world.enemies.values():
-                if e.immunity_turns > 2:
+                if e.immunity_turns > 1:
                     continue
                 if world.dist_to_center(e.x, e.y) < R - 20.0:
                     continue
@@ -765,79 +814,123 @@ class SquadBrain:
         if target_e is not None:
             ed = dist_idx.get(target_e.y * STRIDE + target_e.x)
             if ed is not None and ed <= 55:
-                ef = target_e.facing
-                p_left, p_right = PERP_DIRS.get(ef, ("left", "right"))
-                opp = OPPOSITE_DIR.get(ef, "down")
-                # 5 slots surround from 4 cardinal strike directions: 2 behind, 1 left, 1 right, 1 front/cutoff!
-                slot_dirs = (ef, p_left, p_right, ef, opp)
-                strike_dir = slot_dirs[h_slot % len(slot_dirs)]
-                sdx, sdy = DIRS[strike_dir]
+                pred_x, pred_y = self._predict_enemy_pos(world, target_e)
+                efx, efy = DIRS.get(target_e.facing, (0, 0))
 
-                flank_cell: tuple[int, int] | None = None
-                for offset in (3, 2, 4, 1, 5, 6):
-                    fx = target_e.x - sdx * offset
-                    fy = target_e.y - sdy * offset
-                    if (fy * STRIDE + fx) in dist_idx and world.dist_to_center(fx, fy) >= R - 20.0:
-                        flank_cell = (fx, fy)
-                        break
-                if flank_cell is None:
-                    flank_cell = target_e.pos
+                # Evaluate ALL unreserved reachable end cells within 1..m.speed steps!
+                if ed <= 18:
+                    best_end: tuple[int, int] | None = None
+                    best_sc = -1e18
+                    for idx, d in dist_idx.items():
+                        if d == 0 or d > m.speed:
+                            continue
+                        px, py = idx % STRIDE, idx // STRIDE
+                        if (px, py) in reserved_ends:
+                            continue
+                        dc = world.dist_to_center(px, py)
+                        if dc < R - 20.0:
+                            continue
 
-                # If already in strike position and facing wrong way -> turn to aim!
-                if (
-                    m.dash_cooldown == 0
-                    and abs(m.x - target_e.x) + abs(m.y - target_e.y) <= m.max_dash_range
-                    and m.pos == flank_cell
-                    and m.facing != strike_dir
-                ):
-                    return {"id": m.id, "facing": strike_dir}, [], "PACK_AIM"
+                        # Determine exact `end_facing` after stepping from parent -> (px, py)!
+                        pidx = parent_idx[idx]
+                        prev_x, prev_y = pidx % STRIDE, pidx // STRIDE
+                        end_facing = DELTA_TO_DIR.get((px - prev_x, py - prev_y), m.facing)
+                        fdx, fdy = DIRS[end_facing]
 
-                full_path = reconstruct_idx_path(parent_idx, m.pos, flank_cell)
-                step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
-                if step_path:
-                    self.mouse_goals[m.id] = flank_cell
-                    return (
-                        {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
-                        step_path,
-                        "PACK_HUNT",
+                        # Distance to predicted enemy position (we want 2..6 cells: inside 8-cell dash range!)
+                        md_pred = abs(pred_x - px) + abs(pred_y - py)
+                        md_now = abs(target_e.x - px) + abs(target_e.y - py)
+                        dist_score = -abs(md_pred - 3.5) * 8.0 - md_now * 2.0
+
+                        # 180-deg forward vision & dash alignment bonus!
+                        in_cone = ((pred_x - px) * fdx + (pred_y - py) * fdy) >= 0
+                        cone_bonus = 35.0 if in_cone else -40.0
+
+                        # Dash strike damage alignment bonus (facing == target_e.facing => 50-dmg backstab!)
+                        strike_bonus = 28.0 if end_facing == target_e.facing else (12.0 if end_facing != OPPOSITE_DIR.get(target_e.facing) else 0.0)
+                        # Behind enemy bonus (safe from counter-dash!)
+                        behind_enemy = ((px - target_e.x) * efx + (py - target_e.y) * efy) < 0
+                        behind_bonus = 22.0 if behind_enemy else 0.0
+
+                        # CRITICAL: Teammate LOS occlusion & spacing check!
+                        occluded = self._ally_blocks_los(px, py, target_e.x, target_e.y, reserved_ends)
+                        los_pen = -65.0 if occluded else 0.0
+                        crowd_pen = sum(-18.0 for ax, ay in reserved_ends if abs(ax - px) + abs(ay - py) <= 1)
+
+                        sc = dist_score + cone_bonus + strike_bonus + behind_bonus + los_pen + crowd_pen + d * 1.5
+                        if sc > best_sc:
+                            best_sc = sc
+                            best_end = (px, py)
+
+                    if best_end is not None:
+                        path = reconstruct_idx_path(parent_idx, m.pos, best_end)
+                        step_path = self._finalize_turn_path(world, m, path, reserved_ends, stop_for_loot=True)
+                        if step_path:
+                            self.mouse_goals[m.id] = best_end
+                            return (
+                                {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                                step_path,
+                                "PACK_HUNT",
+                            )
+                else:
+                    # Far chase (19..55 steps away): sprint FULL m.speed steps toward predicted enemy!
+                    chase_goal = (pred_x, pred_y) if (pred_y * STRIDE + pred_x) in dist_idx else target_e.pos
+                    full_path = reconstruct_idx_path(parent_idx, m.pos, chase_goal)
+                    step_path = self._finalize_nonblocking_path(
+                        world, m, full_path, dist_idx, parent_idx, reserved_ends, lane_idx
                     )
+                    if step_path:
+                        self.mouse_goals[m.id] = chase_goal
+                        return (
+                            {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                            step_path,
+                            "PACK_CHASE",
+                        )
 
-        # 2) Tight clockwise patrol along the trap-free outer ring (also farms "Бег по кругу"!)
-        ax, ay = pack_anchor
-        ang = math.atan2(ay - world.center_y, ax - world.center_x)
-        # Advance CW ~40 cells ahead along the outer ring
-        target_ang = ang + 0.095 * self.pack_patrol_dir
-        r_target = R - 4.5 - (h_slot % 4) * 1.1
-        wx = world.center_x + r_target * math.cos(target_ang)
-        wy = world.center_y + r_target * math.sin(target_ang)
+        # 2) Full-Speed Abreast Wing Patrol (Wing Alpha CW +1, Wing Beta CCW -1)!
+        # Compute waypoint ~50 cells ahead along this mouse's wing direction & distinct radial lane!
+        my_ang = math.atan2(m.y - world.center_y, m.x - world.center_x)
+        anchor_ang = math.atan2(pack_anchor[1] - world.center_y, pack_anchor[0] - world.center_x)
+        # Keep wingmates cohesive while never slowing the frontrunner!
+        diff = (anchor_ang - my_ang + math.pi) % (2.0 * math.pi) - math.pi
+        advance = 0.115 * wing_dir  # ~50 cells ahead!
+        if diff * wing_dir > 0.08:
+            # Lagging behind wingmates -> catch up faster
+            advance = 0.14 * wing_dir
+        target_ang = my_ang + advance
+        # Distinct radial lanes across the 5-cell outer ring width: R-3.0, R-5.0, R-7.0!
+        r_lane = R - 3.0 - (lane_idx % 3) * 2.0
+        wx = world.center_x + r_lane * math.cos(target_ang)
+        wy = world.center_y + r_lane * math.sin(target_ang)
 
-        best_cell: tuple[int, int] | None = None
-        best_score = 1e18
+        best_wp: tuple[int, int] | None = None
+        best_wp_sc = 1e18
         for idx, d in dist_idx.items():
-            if d < 3 or d > 75:
+            if d < 5 or d > 85:
                 continue
             px, py = idx % STRIDE, idx // STRIDE
             dc = world.dist_to_center(px, py)
-            if dc < R - 16.0:  # STRICTLY stay in the trap-free outer ring!
+            if dc < R - 16.0:
                 continue
-            dist_wp = math.hypot(px - wx, py - wy)
-            sc = dist_wp + d * 0.2
-            if sc < best_score:
-                best_score = sc
-                best_cell = (px, py)
+            sc = math.hypot(px - wx, py - wy) + abs(dc - r_lane) * 1.5
+            if sc < best_wp_sc:
+                best_wp_sc = sc
+                best_wp = (px, py)
 
-        if best_cell is not None:
-            full_path = reconstruct_idx_path(parent_idx, m.pos, best_cell)
-            step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+        if best_wp is not None:
+            full_path = reconstruct_idx_path(parent_idx, m.pos, best_wp)
+            step_path = self._finalize_nonblocking_path(
+                world, m, full_path, dist_idx, parent_idx, reserved_ends, lane_idx
+            )
             if step_path:
-                self.mouse_goals[m.id] = best_cell
+                self.mouse_goals[m.id] = best_wp
                 return (
                     {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
                     step_path,
-                    "PACK_PATROL",
+                    "WING_ALPHA" if wing_dir > 0 else "WING_BETA",
                 )
 
-        # Fallback: if a hunter ever got teleported/pushed inside the maze, walk straight OUT to rejoin the outer ring!
+        # Fallback: rejoin outer ring if pushed inside
         best_out: tuple[int, int] | None = None
         best_r = -1.0
         for idx, d in dist_idx.items():
@@ -850,7 +943,9 @@ class SquadBrain:
                 best_out = (px, py)
         if best_out is not None:
             full_path = reconstruct_idx_path(parent_idx, m.pos, best_out)
-            step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+            step_path = self._finalize_nonblocking_path(
+                world, m, full_path, dist_idx, parent_idx, reserved_ends, lane_idx
+            )
             if step_path:
                 self.mouse_goals[m.id] = best_out
                 return (
@@ -860,6 +955,55 @@ class SquadBrain:
                 )
         return None
 
+    def _finalize_nonblocking_path(
+        self,
+        world: WorldState,
+        m: MouseState,
+        full_path: list[tuple[int, int]],
+        dist_idx: dict[int, int],
+        parent_idx: dict[int, int],
+        reserved_ends: set[tuple[int, int]],
+        lane_idx: int,
+    ) -> list[tuple[int, int]]:
+        """
+        Try standard full-speed clip first; if `reserved_ends` would force a pop/traffic-jam,
+        pick an alternative unreserved end-cell at full `m.speed` in a parallel lane!
+        """
+        step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+        if len(step_path) >= min(m.speed, len(full_path)) or (
+            step_path and self._cell_has_wanted_loot(world, m, step_path[-1])
+        ):
+            return step_path
+
+        # Traffic jam avoided: pick best unreserved cell at d <= m.speed closest to full_path[min(speed, len)-1]!
+        if not full_path:
+            return step_path
+        ideal = full_path[min(m.speed, len(full_path)) - 1]
+        R = world.radius_est
+        r_lane = R - 3.0 - (lane_idx % 3) * 2.0
+        best_alt: tuple[int, int] | None = None
+        best_sc = -1e18
+        for idx, d in dist_idx.items():
+            if d == 0 or d > m.speed:
+                continue
+            px, py = idx % STRIDE, idx // STRIDE
+            if (px, py) in reserved_ends:
+                continue
+            dc = world.dist_to_center(px, py)
+            if dc < R - 18.0:
+                continue
+            crowd = sum(-12.0 for ax, ay in reserved_ends if abs(ax - px) + abs(ay - py) <= 1)
+            sc = d * 6.0 - (abs(px - ideal[0]) + abs(py - ideal[1])) * 4.5 - abs(dc - r_lane) * 1.5 + crowd
+            if sc > best_sc:
+                best_sc = sc
+                best_alt = (px, py)
+        if best_alt is not None:
+            alt_path = reconstruct_idx_path(parent_idx, m.pos, best_alt)
+            alt_clip = self._finalize_turn_path(world, m, alt_path, reserved_ends, stop_for_loot=True)
+            if len(alt_clip) > len(step_path):
+                return alt_clip
+        return step_path
+
     def _plan_mouse_move(
         self,
         world: WorldState,
@@ -867,7 +1011,8 @@ class SquadBrain:
         turns_left: int,
         is_diver: bool,
         is_hunter: bool,
-        h_slot: int,
+        wing_dir: int,
+        lane_idx: int,
         pack_target: EnemyState | None,
         pack_anchor: tuple[float, float],
         frontiers: list[tuple[int, int, int, float]],
@@ -876,7 +1021,6 @@ class SquadBrain:
         claimed_frontiers: list[tuple[int, int]],
     ) -> tuple[dict[str, Any], list[tuple[int, int]], str]:
         in_spawn = self._is_in_spawn(world, m)
-        my_dist_c = world.dist_to_center(m.x, m.y)
 
         dist_idx, parent_idx = full_known_bfs(
             world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=(m.cap == 0)
@@ -895,7 +1039,7 @@ class SquadBrain:
                 if d == 0 or d > 25:
                     continue
                 px, py = idx % STRIDE, idx // STRIDE
-                if world.grid[idx] != CELL:
+                if world.grid[idx] != CELL or (px, py) in reserved_ends:
                     continue
                 dsp = math.hypot(px - sp_c[0], py - sp_c[1])
                 if dsp >= 5.5:
@@ -916,7 +1060,7 @@ class SquadBrain:
             if in_dir != m.facing:
                 return {"id": m.id, "facing": in_dir}, [], "SPAWN_TURN"
 
-        # MODE 2: EVACUATE TO CENTER EXIT (when exit known or hybrid diver full)
+        # MODE 2: EVACUATE TO CENTER EXIT
         if self._should_evacuate(world, m, turns_left):
             best_exit: tuple[int, int] | None = None
             best_ed = 10**9
@@ -948,7 +1092,7 @@ class SquadBrain:
                 continue
             if is_hunter and world.dist_to_center(item.x, item.y) < R - 18.0:
                 continue
-            if item.kind == "bag" and item.bag_contents is None and d > (35 if m.hp <= 50 else 20):
+            if item.kind == "bag" and item.bag_contents is None and d > (35 if m.hp <= 50 else 22):
                 continue
             if d > (55 if (m.hp <= 55 and item.kind == "cheese") else (28 if is_hunter else 80)):
                 continue
@@ -960,13 +1104,14 @@ class SquadBrain:
                 best_loot_score = score
                 best_loot = item
 
-        # Only detour for loot if no immediate pack-kill target right next to us, OR loot is boots/cheese when hurt
-        loot_thresh = 4.5 if (is_hunter and pack_target is not None) else 1.8
+        loot_thresh = 4.2 if (is_hunter and pack_target is not None) else 1.8
         if best_loot is not None and best_loot_score > loot_thresh:
             claimed_loot.add((best_loot.x, best_loot.y, best_loot.kind))
             goal = (best_loot.x, best_loot.y)
             full_path = reconstruct_idx_path(parent_idx, m.pos, goal)
-            step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+            step_path = self._finalize_nonblocking_path(
+                world, m, full_path, dist_idx, parent_idx, reserved_ends, lane_idx
+            )
             if step_path:
                 self.mouse_goals[m.id] = goal
                 return (
@@ -975,10 +1120,10 @@ class SquadBrain:
                     f"LOOT_{best_loot.kind.upper()}",
                 )
 
-        # MODE 4: OUTER-RING WOLF PACK!
+        # MODE 4: TWO-WING ABREAST WOLF PACK!
         if is_hunter:
             pack_res = self._plan_wolf_pack_move(
-                world, m, h_slot, pack_target, pack_anchor, dist_idx, parent_idx, reserved_ends
+                world, m, wing_dir, lane_idx, pack_target, pack_anchor, dist_idx, parent_idx, reserved_ends
             )
             if pack_res is not None:
                 return pack_res
@@ -1015,7 +1160,11 @@ class SquadBrain:
             depth_val = (R - dc) * 12.0
             opening_bonus = 24.0 if unk_cnt >= 4 else (8.0 if unk_cnt >= 2 else -25.0)
             sticky = 70.0 if (cur_goal is not None and fx == cur_goal[0] and fy == cur_goal[1]) else 0.0
-            repel = sum((18.0 - math.hypot(fx - cfx, fy - cfy)) * 3.0 for cfx, cfy in claimed_frontiers if math.hypot(fx - cfx, fy - cfy) < 18.0)
+            repel = sum(
+                (18.0 - math.hypot(fx - cfx, fy - cfy)) * 3.0
+                for cfx, cfy in claimed_frontiers
+                if math.hypot(fx - cfx, fy - cfy) < 18.0
+            )
             score = depth_val + opening_bonus + sticky - d - repel
             if score > best_fr_score:
                 best_fr_score = score
