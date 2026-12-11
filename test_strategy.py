@@ -408,6 +408,70 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         self.assertIn("DASH_KILL", brain.mouse_roles.values())
         self.assertTrue(any(m.get("target") == "e1" for m in cmd["mice"]))
 
+    def test_bfs_avoids_trap_reactivating_on_arrival_turn(self):
+        from pathfinding import full_known_bfs
+        world = WorldState(round_id="r_trap_eta")
+        world.turn_no = 10
+        # 10-cell corridor: trap at x=16 reactivates on turn 11 (mouse arrives on turn 11 since nd=6 > 5!)
+        for x in range(10, 20):
+            world._set_cell(x, 10, CELL)
+        world.record_trap(16, 10, "hatch", triggered_turn=5)  # disabled_until = 11
+        dist, _ = full_known_bfs(world, (10, 10), avoid_traps=True)
+        # Cannot pass (16, 10) because arrival turn is 10 + (6-1)//5 = 11 >= 11!
+        self.assertNotIn(10 * STRIDE + 16, dist)
+        self.assertNotIn(10 * STRIDE + 17, dist)
+
+    def test_wolfpack_cd_defend_turn_mitigates_backstab(self):
+        world = WorldState(round_id="r_def")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, 411] for x in range(795, 815)]
+        world.update({
+            "roundId": "r_def",
+            "turnNo": 50,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                # Full 100 HP mouse on dash CD facing right, enemy behind facing right (50-dmg backstab!)
+                {"id": "w0", "position": [805, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 2},
+                {"id": "w1", "position": [809, 411], "facing": "left", "hp": 100, "speed": 5, "dashCooldown": 0},
+                {"id": "w2", "position": [810, 411], "facing": "left", "hp": 100, "speed": 5, "dashCooldown": 0},
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "evil", "position": [800, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+            ],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        cmd = brain.decide(world, 1000.0)
+        self.assertEqual(brain.mouse_roles["w0"], "DEFEND_TURN")
+        w0_cmd = next(c for c in cmd["mice"] if c["id"] == "w0")
+        self.assertEqual(w0_cmd["facing"], "left")
+
+    def test_wolfpack_full_pocket_carrier_peels_off_to_deliver(self):
+        world = WorldState(round_id="r_wp_coin")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        world.update({
+            "roundId": "r_wp_coin",
+            "turnNo": 100,
+            "size": [823, 823],
+            "mice": [
+                {"id": "w0", "position": [800, 411], "facing": "up", "hp": 100, "speed": 5,
+                 "pocket": {"coins": 5, "cheese": 1}},
+                {"id": "w1", "position": [801, 411], "facing": "up", "hp": 100, "speed": 5},
+                {"id": "w2", "position": [802, 411], "facing": "up", "hp": 100, "speed": 5},
+                {"id": "w3", "position": [803, 411], "facing": "up", "hp": 100, "speed": 5},
+                {"id": "w4", "position": [804, 411], "facing": "up", "hp": 100, "speed": 5},
+            ],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        self.assertTrue(brain._should_evacuate(world, world.mice["w0"], turns_left=500))
+        self.assertFalse(brain._should_evacuate(world, world.mice["w1"], turns_left=500))
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):

@@ -38,13 +38,12 @@ def full_known_bfs(
             for (x1, y1), (x2, y2) in world.ball_danger_edges
         }
 
-    trap_idx: set[int] = set()
+    trap_until: dict[int, int] = {}
+    tno = world.turn_no
     if avoid_traps and world.known_traps:
-        tno = world.turn_no
-        trap_idx = {
-            ty * STRIDE + tx
+        trap_until = {
+            ty * STRIDE + tx: t.disabled_until
             for (tx, ty), t in world.known_traps.items()
-            if tno >= t.disabled_until
         }
 
     dist: dict[int, int] = {start_idx: 0}
@@ -77,8 +76,9 @@ def full_known_bfs(
                 if nd <= 8 and ball_idx:
                     if nidx in ball_idx or (cur, nidx) in ball_edge_idx:
                         continue
-                if trap_idx and nidx in trap_idx:
-                    continue
+                if trap_until and nidx in trap_until:
+                    if tno + (nd - 1) // 5 >= trap_until[nidx]:
+                        continue
                 dist[nidx] = nd
                 parent[nidx] = cur
                 q.append(nidx)
@@ -99,8 +99,9 @@ def full_known_bfs(
                 if nd <= 8 and ball_idx:
                     if nidx in ball_idx or (cur, nidx) in ball_edge_idx:
                         continue
-                if trap_idx and nidx in trap_idx:
-                    continue
+                if trap_until and nidx in trap_until:
+                    if tno + (nd - 1) // 5 >= trap_until[nidx]:
+                        continue
                 dist[nidx] = nd
                 parent[nidx] = cur
                 q.append(nidx)

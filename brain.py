@@ -205,7 +205,26 @@ class SquadBrain:
         scout_set = set(self.scout_ids)
         carriers = {m.id for m in all_stable if self._should_evacuate(world, m, turns_left)}
         if self.mode == "wolfpack":
-            hunter_list = all_stable
+            # Keep all 5 mice in the combat phalanx; only a loaded carrier delivering
+            # coins (known exit, or full pocket 5-7 coins!) peels off to cash out!
+            if len(carriers) > 1 and not world.exit_cells:
+                best_carrier = max(carriers, key=lambda cid: (world.mice[cid].coins, world.mice[cid].hp, cid))
+                carriers = {best_carrier}
+            hunter_list = [m for m in all_stable if m.id not in carriers]
+            if world.exit_cells and carriers:
+                self.delivery_routes.clear()
+                for cid in carriers:
+                    cm = world.mice[cid]
+                    if cm.coins >= ESCORT_MIN_COINS:
+                        dists, parents = full_known_bfs(world, cm.pos, allow_spawn=False,
+                                                        avoid_balls=True, avoid_traps=True)
+                        best_ex = min(
+                            (pos for pos in world.exit_cells if pos[1] * STRIDE + pos[0] in dists),
+                            key=lambda pos: dists[pos[1] * STRIDE + pos[0]],
+                            default=None,
+                        )
+                        if best_ex is not None:
+                            self.delivery_routes[cid] = reconstruct_idx_path(parents, cm.pos, best_ex)
         else:
             eligible = [m for m in all_stable if m.id not in carriers and m.id not in scout_set]
             hunter_list = eligible[:-1] if self.mode == "hybrid" and len(eligible) == 5 and not world.exit_cells else eligible
@@ -252,7 +271,13 @@ class SquadBrain:
                     continue
 
             if threat_info is not None and m.armor == 0 and m.immunity_turns == 0:
-                if threat_info["max_dmg"] >= m.hp and threat_info["front_dmg"] < m.hp:
+                lethal_save = threat_info["max_dmg"] >= m.hp and threat_info["front_dmg"] < m.hp
+                cd_mitigate = (
+                    m.dash_cooldown > 0
+                    and threat_info["max_dmg"] >= 50
+                    and (threat_info["max_dmg"] - threat_info["front_dmg"]) >= 30
+                )
+                if lethal_save or cd_mitigate:
                     face_dir = threat_info["face_dir"]
                     if face_dir and face_dir != m.facing:
                         commands[mid] = {"id": mid, "facing": face_dir}
@@ -260,11 +285,13 @@ class SquadBrain:
                         self.mouse_roles[mid] = "DEFEND_TURN"
                         continue
 
-        # 3. Emergency rolling-ball dodge
+        # 3. Emergency rolling-ball dodge (1st turn sweep + proactive 2nd-turn corridor exit when <=75 HP!)
+        corridor_cells = getattr(world, "ball_corridor_cells", set())
         for mid, m in world.mice.items():
             if mid in commands:
                 continue
-            if m.cap == 0 and m.pos in world.ball_danger_cells:
+            in_ball_danger = m.pos in world.ball_danger_cells or (m.hp <= 75 and m.pos in corridor_cells)
+            if m.cap == 0 and in_ball_danger:
                 dodge = self._find_ball_dodge(world, m, reserved_move_ends)
                 if dodge:
                     commands[mid] = {"id": mid, "path": [[p[0], p[1]] for p in dodge]}
@@ -272,7 +299,7 @@ class SquadBrain:
                     reserved_move_ends.add(dodge[-1])
                     self.mouse_roles[mid] = "DODGE_BALL"
 
-        if self.mode == "adaptive" and world.enemies:
+        if self.mode in ("adaptive", "wolfpack") and world.enemies and self.delivery_routes:
             occupied = {m.pos for m in all_stable}
             for mid in sorted(carriers, key=lambda i: (-world.mice[i].coins, i)):
                 route = self.delivery_routes.get(mid)
@@ -520,10 +547,36 @@ class SquadBrain:
 
     def _compute_evacuation(self, world: WorldState, m: MouseState, turns_left: int) -> bool:
         if self.mode == "wolfpack":
-            if not world.exit_cells:
+            if m.coins <= 0:
                 return False
-            return m.coins > 0 and (m.coins >= 4 or turns_left <= 20 or
-                                    any(abs(m.x-x) + abs(m.y-y) <= m.speed for x, y in world.exit_cells))
+            if world.exit_cells:
+                if m.coins >= 4 or turns_left <= 20:
+                    return True
+                if any(abs(m.x - x) + abs(m.y - y) <= m.speed for x, y in world.exit_cells):
+                    return True
+                dist_idx, _ = full_known_bfs(
+                    world, m.pos, allow_spawn=self._is_in_spawn(world, m),
+                    avoid_balls=True, avoid_traps=(m.cap == 0),
+                )
+                dists = [dist_idx[y * STRIDE + x] for x, y in world.exit_cells if y * STRIDE + x in dist_idx]
+                if dists:
+                    travel_turns = math.ceil(min(dists) / max(1, m.speed))
+                    if travel_turns + 15 >= turns_left:
+                        return True
+                    if m.coins >= 2 and travel_turns <= 25:
+                        return True
+                return False
+            # Exit not yet discovered: only peel off to deliver if pockets are FULL (5 or 7 coins = 76-106 pts!)
+            # and we have enough squad + time + survivability to push to the center!
+            if (
+                m.coins >= m.max_coins
+                and turns_left >= 130
+                and len(world.mice) >= 4
+                and not self._is_in_spawn(world, m)
+                and (m.hp >= 75 or m.cap > 0 or m.cheese > 0)
+            ):
+                return True
+            return False
         if m.coins <= 0:
             return bool(world.exit_cells) and (len(world.mice) <= 2 or turns_left <= 35)
         if m.coins >= min(4, m.max_coins):
@@ -671,9 +724,14 @@ class SquadBrain:
                 if needs_boost and m.cheese < 1:
                     continue
                 route = [m.pos, *steps_path]
-                if any(p in world.ball_danger_cells for p in route) and not m.cap:
-                    continue
+                if not m.cap:
+                    if any(p in world.ball_danger_cells for p in route):
+                        continue
+                    if any((a, b) in world.ball_danger_edges for a, b in zip(route, route[1:])):
+                        continue
                 if any(world.is_trap_active(*p) for p in route):
+                    continue
+                if m.cap == 0 and world.trap_reactivates_next_turn(*pre):
                     continue
                 dmg = self._dash_damage(m.facing, e.facing)
                 options_by_enemy.setdefault(e.id, []).append(
@@ -715,6 +773,7 @@ class SquadBrain:
                     -o.raw_damage,
                     1 if o.boost else 0,
                     1 if world.mice[o.mouse_id].immunity_turns > 0 else 0,
+                    0 if world.mice[o.mouse_id].armor > 0 else 1,
                     -world.mice[o.mouse_id].hp,
                 )
             )
@@ -794,6 +853,8 @@ class SquadBrain:
                 )
                 if enemy_backup >= 2 and nearby_allies <= enemy_backup and m.armor == 0:
                     continue
+                if m.hp <= 50 and m.armor == 0 and enemy_backup >= 1:
+                    continue
                 if self.mode == "adaptive" and not safe_from_retaliation and nearby_allies < enemy_backup:
                     continue
                 is_hunter = m.id in hunter_ids
@@ -830,8 +891,9 @@ class SquadBrain:
         dist_idx, parent_idx = full_known_bfs(
             world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=True, max_nodes=200
         )
+        corridor = getattr(world, "ball_corridor_cells", set())
         best: tuple[int, int] | None = None
-        best_d = 999
+        best_key = (99, 999)
         for idx, d in dist_idx.items():
             if d == 0 or d > m.speed:
                 continue
@@ -840,8 +902,9 @@ class SquadBrain:
                 continue
             path = reconstruct_idx_path(parent_idx, m.pos, pos)
             bad = any((a, b) in world.ball_danger_edges for a, b in zip([m.pos] + path[:-1], path))
-            if not bad and d < best_d:
-                best_d = d
+            key = (1 if pos in corridor else 0, d)
+            if not bad and key < best_key:
+                best_key = key
                 best = pos
         if best is not None:
             return reconstruct_idx_path(parent_idx, m.pos, best)
@@ -904,9 +967,9 @@ class SquadBrain:
         if self.mode == "adaptive":
             return self._adaptive_loot_value(m, item) * age_decay
         if k == "boots":
-            return (240.0 if m.boots == 0 else 0.0) * age_decay
+            return (280.0 if m.boots == 0 else 0.0) * age_decay
         if k == "armor":
-            return (140.0 if m.armor == 0 else 0.0) * age_decay
+            return (240.0 if m.armor == 0 else 0.0) * age_decay
         if k == "cheese":
             room = m.max_cheese - m.cheese
             if room <= 0:
@@ -916,39 +979,39 @@ class SquadBrain:
                 om.id != m.id and om.hp <= 65 and om.cheese == 0 and abs(om.x - item.x) + abs(om.y - item.y) <= 30
                 for om in world.mice.values()
             )
-            if m.hp > 75 and (m.cheese >= 1 or ally_needs_cheese):
-                return (15.0 if not ally_needs_cheese else 0.0) * age_decay
-            base = 110.0 if m.cheese == 0 else 45.0
+            if m.hp > 75 and ally_needs_cheese and m.cheese >= 1:
+                return 0.0
+            base = 150.0 if m.cheese == 0 else 75.0
             if m.hp <= 65:
-                base += 190.0
+                base += 200.0
             return base * age_decay
         if k == "belt":
-            return (90.0 if m.belt == 0 else 0.0) * age_decay
+            return (135.0 if m.belt == 0 else 0.0) * age_decay
         if k == "cap":
-            return (55.0 if m.cap == 0 else 0.0) * age_decay
+            return (120.0 if m.cap == 0 else 0.0) * age_decay
         if k == "coin":
             room = m.max_coins - m.coins
             if room <= 0:
                 return 0.0
-            return (25.0 if self.mode == "wolfpack" else 65.0) * min(room, item.amount) * age_decay
+            return (95.0 if self.mode == "wolfpack" else 80.0) * min(room, item.amount) * age_decay
         if k == "bag":
             if item.bag_contents is None:
-                need_gear = (m.boots == 0 or m.armor == 0 or m.cheese < m.max_cheese)
-                return (105.0 if need_gear else 25.0) * age_decay
+                need_gear = (m.boots == 0 or m.armor == 0 or m.cap == 0 or m.belt == 0 or m.cheese < m.max_cheese)
+                return (195.0 if need_gear else 95.0) * age_decay
             val = 0.0
             c = item.bag_contents
             if c.get("boots", 0) > 0 and m.boots == 0:
-                val += 240.0
+                val += 280.0
             if c.get("armor", 0) > 0 and m.armor == 0:
-                val += 140.0
+                val += 240.0
             if c.get("cheese", 0) > 0 and m.cheese < m.max_cheese:
-                val += 110.0
+                val += 150.0 if m.cheese == 0 else 75.0
             if c.get("belt", 0) > 0 and m.belt == 0:
-                val += 90.0
+                val += 135.0
             if c.get("cap", 0) > 0 and m.cap == 0:
-                val += 55.0
+                val += 120.0
             if c.get("coins", 0) > 0 and m.coins < m.max_coins:
-                val += 25.0 * min(m.max_coins - m.coins, c["coins"])
+                val += 95.0 * min(m.max_coins - m.coins, c["coins"])
             return val * age_decay
         return 0.0
 
@@ -1095,13 +1158,15 @@ class SquadBrain:
             and m.cheese == 0
         )
         outnumbered_kite = False
-        if self.mode == "adaptive" and not wounded_kite and len(close_enemies) >= 2:
+        if not wounded_kite and len(close_enemies) >= 2:
             local_allies = sum(
                 1
                 for om in world.mice.values()
                 if om.hp >= 40 and abs(om.x - m.x) + abs(om.y - m.y) <= 18
             )
-            if len(close_enemies) >= local_allies + 1:
+            if self.mode == "adaptive" and len(close_enemies) >= local_allies + 1:
+                outnumbered_kite = True
+            elif self.mode == "wolfpack" and len(world.mice) <= 3 and len(close_enemies) >= local_allies + 2:
                 outnumbered_kite = True
 
         if not wounded_kite and not outnumbered_kite:
@@ -1397,7 +1462,10 @@ class SquadBrain:
     ) -> tuple[dict[str, Any], list[tuple[int, int]], str]:
         in_spawn = self._is_in_spawn(world, m)
         is_scout = m.id in self.scout_ids or m.id == self.scout_id
-        cautious = self.mode == "adaptive" and (is_scout or m.id in self.courier_ids)
+        cautious = (
+            (self.mode == "adaptive" and (is_scout or m.id in self.courier_ids))
+            or (self.mode == "wolfpack" and is_diver)
+        )
 
         dist_idx, parent_idx = full_known_bfs(
             world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=(cautious or m.cap == 0)
@@ -1506,7 +1574,11 @@ class SquadBrain:
                 best_loot_score = score
                 best_loot = item
 
-        loot_thresh = 4.2 if (is_hunter and pack_target is not None) else 1.8
+        if is_hunter and pack_target is not None:
+            pt_dist = abs(pack_target.x - m.x) + abs(pack_target.y - m.y)
+            loot_thresh = 11.0 if pt_dist <= 14 else 4.2
+        else:
+            loot_thresh = 1.8
         if best_loot is not None and best_loot_score > loot_thresh:
             goal = (best_loot.x, best_loot.y)
             full_path = reconstruct_idx_path(parent_idx, m.pos, goal)
