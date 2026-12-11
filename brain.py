@@ -421,7 +421,7 @@ class SquadBrain:
             cur = world.mice.get(sid)
             if cur is None or self.stuck_scouts.get(sid, 0) > turn_no:
                 continue
-            deep_inside = radius > 30.0 and world.dist_to_center(cur.x, cur.y) < radius - 25.0
+            deep_inside = radius > 30.0 and world.dist_to_center(cur.x, cur.y) < radius - 18.0
             if deep_inside:
                 chosen.append(sid)
             elif sid not in threats and (cur.hp > 75 or cur.cap or cur.cheese):
@@ -559,11 +559,22 @@ class SquadBrain:
             return False
         penalty = math.ceil(world.estimated_score * 0.005 * (world.expedition_lost + n))
         if self.mode == "adaptive":
-            # Keep deep survivors: their revealed path can enable the next expedition.
+            # NEVER self-recall live divers or mice already inside the maze — let them
+            # finish reaching the center uninterrupted!
+            active_scouts = set(self.scout_ids)
+            if self.scout_id:
+                active_scouts.add(self.scout_id)
+            radius = getattr(world, "radius_est", 0.0)
+            for m in world.mice.values():
+                in_maze = radius > 30.0 and world.dist_to_center(m.x, m.y) < radius - 22.0
+                if in_maze and (m.hp >= 50 or m.cheese > 0 or m.cap > 0):
+                    return False
+                if m.id in active_scouts and (m.hp >= 75 or m.cheese > 0 or m.cap > 0) and not world.exit_cells:
+                    return False
             on_outer_ring = all(
-                world.dist_to_center(m.x, m.y) >= world.radius_est * 0.85
+                world.dist_to_center(m.x, m.y) >= radius - 22.0
                 for m in world.mice.values()
-            )
+            ) if radius > 30.0 else True
             if on_outer_ring and penalty <= 4 and turns_left >= 150:
                 return True
         # In wolfpack mode, fighting 2v5 with <= 2 mice cuts kill rate by 65%; recall for 5 fresh mice if no free kill right here!
@@ -1000,11 +1011,11 @@ class SquadBrain:
             enemy_cluster = sum(
                 1
                 for oe in world.enemies.values()
-                if abs(oe.x - e.x) + abs(oe.y - e.y) <= 15
+                if abs(oe.x - e.x) + abs(oe.y - e.y) <= 18
             )
             outnumbered_pen = (
-                -140.0 if (self.mode == "adaptive" and enemy_cluster >= len(hs) + 2)
-                else (35.0 if (self.mode == "adaptive" and enemy_cluster <= len(hs)) else 0.0)
+                -180.0 if (self.mode == "adaptive" and enemy_cluster >= len(hs) + 1)
+                else (40.0 if (self.mode == "adaptive" and enemy_cluster <= len(hs)) else 0.0)
             )
             score = (
                 (160.0 if e.hp <= 50 and e.armor == 0 else (95.0 if e.hp <= 80 else 50.0))
@@ -1066,22 +1077,29 @@ class SquadBrain:
     ) -> tuple[dict[str, Any], list[tuple[int, int]], str] | None:
         if not world.enemies or m.immunity_turns > 0:
             return None
+        kite_radius = 19 if self.mode == "adaptive" else 13
         close_enemies = [
             e for e in world.enemies.values()
-            if e.dash_cooldown <= 1 and abs(e.x - m.x) + abs(e.y - m.y) <= 13
+            if e.dash_cooldown <= 1 and abs(e.x - m.x) + abs(e.y - m.y) <= kite_radius
         ]
         if not close_enemies:
             return None
 
-        wounded_kite = (m.hp <= (50 if self.mode == "adaptive" else 30)) and m.armor == 0 and m.cheese == 0
+        near_13 = [e for e in close_enemies if abs(e.x - m.x) + abs(e.y - m.y) <= 13]
+        wounded_kite = (
+            bool(near_13)
+            and (m.hp <= (50 if self.mode == "adaptive" else 30))
+            and m.armor == 0
+            and m.cheese == 0
+        )
         outnumbered_kite = False
-        if self.mode == "adaptive" and not wounded_kite and len(close_enemies) >= 3:
+        if self.mode == "adaptive" and not wounded_kite and len(close_enemies) >= 2:
             local_allies = sum(
                 1
                 for om in world.mice.values()
-                if om.hp >= 40 and abs(om.x - m.x) + abs(om.y - m.y) <= 15
+                if om.hp >= 40 and abs(om.x - m.x) + abs(om.y - m.y) <= 18
             )
-            if len(close_enemies) >= local_allies + 2:
+            if len(close_enemies) >= local_allies + 1:
                 outnumbered_kite = True
 
         if not wounded_kite and not outnumbered_kite:
@@ -1660,7 +1678,13 @@ class SquadBrain:
             if stop_for_loot and nxt not in reserved_ends:
                 if self._cell_has_wanted_loot(world, m, nxt):
                     break
-        while clipped and (clipped[-1] in reserved_ends or world.trap_reactivates_next_turn(*clipped[-1])):
+        corridor = getattr(world, "ball_corridor_cells", ())
+        avoid_corridor = m.cap == 0 and m.pos not in corridor
+        while clipped and (
+            clipped[-1] in reserved_ends
+            or world.trap_reactivates_next_turn(*clipped[-1])
+            or (avoid_corridor and clipped[-1] in corridor)
+        ):
             clipped.pop()
         return clipped
 

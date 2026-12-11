@@ -360,6 +360,26 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         self.assertEqual(res[2], "KITE_SAFE")
         self.assertGreater(res[1][-1][0], 805)  # Retreats away from enemies to the right
 
+    def test_never_self_recalls_live_deep_diver(self):
+        world = WorldState(round_id="r_norecall")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        world.estimated_score = 40
+        world.expedition_lost = 3
+        world.update({
+            "roundId": "r_norecall",
+            "turnNo": 600,
+            "size": [823, 823],
+            "mice": [
+                {"id": "d1", "position": [310, 743], "facing": "up", "hp": 100, "speed": 5},
+                {"id": "h1", "position": [290, 788], "facing": "left", "hp": 70, "speed": 5},
+            ],
+        }, 1000.0)
+        brain = SquadBrain(mode="adaptive")
+        brain.scout_ids = ["d1"]
+        brain.scout_id = "d1"
+        self.assertFalse(brain._should_recall(world, turns_left=300))
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):

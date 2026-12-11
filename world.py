@@ -150,6 +150,7 @@ class WorldState:
         self.balls: list[BallState] = []
         self.ball_danger_cells: set[tuple[int, int]] = set()
         self.ball_danger_edges: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+        self.ball_corridor_cells: set[tuple[int, int]] = set()
         self.prev_ball_danger_cells: set[tuple[int, int]] = set()
 
         # Persistent loot & traps
@@ -506,6 +507,7 @@ class WorldState:
         self.balls = []
         self.ball_danger_cells = set()
         self.ball_danger_edges = set()
+        self.ball_corridor_cells = set()
         for t in data.get("traps") or []:
             if t.get("type") != "ball":
                 continue
@@ -542,11 +544,11 @@ class WorldState:
                 self.loot[key] = LootItem(x=x, y=y, kind=kind, amount=amt, last_seen_turn=turn_no)
 
     def _mark_ball_trajectory(self, b: BallState) -> None:
-        """Simulate rolling ball for 4 steps (with wall bounce) and mark all crossed cells & edges."""
+        """Simulate rolling ball for 1 turn (exact danger) + 2nd turn (corridor lookahead)."""
         cx, cy = b.x, b.y
         facing = b.facing
         self.ball_danger_cells.add((cx, cy))
-        for _ in range(BALL_SPEED):
+        for step in range(BALL_SPEED * 2):
             dx, dy = DIRS.get(facing, (0, 0))
             nx, ny = cx + dx, cy + dy
             if self.cell_type(nx, ny) == WALL:
@@ -555,9 +557,12 @@ class WorldState:
                 nx, ny = cx + dx, cy + dy
                 if self.cell_type(nx, ny) == WALL:
                     break
-            self.ball_danger_cells.add((nx, ny))
-            self.ball_danger_edges.add(((cx, cy), (nx, ny)))
-            self.ball_danger_edges.add(((nx, ny), (cx, cy)))
+            if step < BALL_SPEED:
+                self.ball_danger_cells.add((nx, ny))
+                self.ball_danger_edges.add(((cx, cy), (nx, ny)))
+                self.ball_danger_edges.add(((nx, ny), (cx, cy)))
+            else:
+                self.ball_corridor_cells.add((nx, ny))
             cx, cy = nx, ny
 
     def _refine_circle_center(self) -> None:
