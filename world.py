@@ -250,6 +250,7 @@ class WorldState:
             self._prev_turn_ts = now_ts
             self._prev_turn_no = turn_no
 
+        consecutive = turn_no == self.turn_no + 1
         self.turn_no = turn_no
         self.next_turn_in = float(data.get("nextTurnIn", 1.0))
         self.prev_mice = self.mice
@@ -338,12 +339,15 @@ class WorldState:
         for old_id, old_m in self.prev_mice.items():
             if old_id not in self.mice:
                 mv = moves_by_id.get(old_id)
-                if mv and mv.get("alive") is False:
+                if not consecutive or not mv:
+                    continue
+                evacuated = mv.get("evacuated") is True or mv.get("reason") in ("exit", "evacuated")
+                if mv.get("alive") is False and not evacuated:
                     self.expedition_lost += 1
                 elif mv and mv.get("reason") == "recalled":
                     self.expedition_lost += 1
-                else:
-                    # Evacuated at center!!
+                elif evacuated or (mv.get("alive") is True and mv.get("completed") is True
+                                   and mv.get("action") in ("move", "dash") and mv.get("position")):
                     self.expedition_evacuated += 1
                     self.estimated_score += 1 + 15 * old_m.coins
                     if mv and mv.get("position"):

@@ -155,7 +155,7 @@ class SquadBrain:
 
         all_stable = sorted(world.mice.values(), key=lambda m: m.id)
         if self.mode == "wolfpack":
-            hunter_list = all_stable
+            hunter_list = all_stable[:-1] if len(all_stable) == 5 and not world.exit_cells else all_stable
         else:
             hunter_list = all_stable[:3] if len(all_stable) >= 3 else all_stable
 
@@ -173,7 +173,8 @@ class SquadBrain:
 
         # 1. Threat assessment + Coordinated 1-turn executions & Wolf-Pack chain-dashes!
         threats = self._assess_enemy_threats(world)
-        dash_cmds = self._plan_dashes(world, threats, hunter_ids, reserved_dash_ends)
+        carriers = {m.id for m in world.mice.values() if self._should_evacuate(world, m, turns_left)}
+        dash_cmds = self._plan_dashes(world, threats, hunter_ids, reserved_dash_ends, carriers)
         for mid, cmd in dash_cmds.items():
             commands[mid] = cmd
             self.mouse_roles[mid] = "DASH_KILL"
@@ -280,7 +281,8 @@ class SquadBrain:
         if self.mode == "wolfpack":
             if not world.exit_cells:
                 return False
-            return m.coins >= 4
+            return m.coins > 0 and (m.coins >= 4 or turns_left <= 20 or
+                                    any(abs(m.x-x) + abs(m.y-y) <= m.speed for x, y in world.exit_cells))
         if m.coins <= 0:
             return False
         if m.coins >= m.max_coins:
@@ -299,7 +301,7 @@ class SquadBrain:
         n = len(world.mice)
         if n == 0 or n > 3 or turns_left < 95:
             return False
-        if self.mode != "wolfpack" and sum(m.coins for m in world.mice.values()) >= 3:
+        if any(m.coins for m in world.mice.values()):
             return False
         penalty = math.ceil(world.estimated_score * 0.005 * (world.expedition_lost + n))
         # In wolfpack mode, fighting 2v5 with <= 2 mice cuts kill rate by 65%; recall for 5 fresh mice if no free kill right here!
@@ -364,13 +366,14 @@ class SquadBrain:
         threats: dict[str, dict[str, Any]],
         hunter_ids: set[str],
         reserved_dash_ends: set[tuple[int, int]],
+        carriers: set[str],
     ) -> dict[str, dict[str, Any]]:
         if not world.enemies:
             return {}
 
         options_by_enemy: dict[str, list[DashOption]] = {}
         for m in world.mice.values():
-            if m.dash_cooldown > 0:
+            if m.dash_cooldown > 0 or m.id in carriers:
                 continue
             fx, fy = DIRS.get(m.facing, (0, 0))
             in_spawn = self._is_in_spawn(world, m)
@@ -1078,7 +1081,7 @@ class SquadBrain:
                     best_exit = (ex, ey)
             if best_exit is not None:
                 full_path = reconstruct_idx_path(parent_idx, m.pos, best_exit)
-                step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+                step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=False)
                 if step_path:
                     self.mouse_goals[m.id] = best_exit
                     return (

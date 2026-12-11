@@ -195,14 +195,6 @@ def main() -> None:
             now_ts = time.time()
             world.update(arena, now_ts)
 
-            if new_keys or world.had_invalid_move:
-                snap_file = cfg.log_dir / f"snap_{rid}_t{tno}.json"
-                snap_file.write_bytes(orjson.dumps(arena))
-
-            if world.had_invalid_move:
-                lcode, logs = api.get_logs()
-                print(f"[INVALID MOVE!] /api/logs ({lcode}): {logs[-5:]}", flush=True)
-
             payload = brain.decide(world, now_ts)
             think_ms = (time.monotonic() - t_think0) * 1000.0
 
@@ -213,6 +205,10 @@ def main() -> None:
                         print(f"[MOVE ERR] HTTP {mcode} t={tno}: {mresp}", flush=True)
                 except Exception as e:
                     print(f"[MOVE EXC] t={tno}: {e}", flush=True)
+
+            if new_keys or world.had_invalid_move:
+                snap_file = cfg.log_dir / f"snap_{rid}_t{tno}.json"
+                snap_file.write_bytes(orjson.dumps(arena))
 
             last_turn_acted = tno
             turns_played += 1
