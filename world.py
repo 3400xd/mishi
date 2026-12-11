@@ -373,20 +373,19 @@ class WorldState:
                 if not consecutive or not mv:
                     continue
                 evacuated = mv.get("evacuated") is True or mv.get("reason") in ("exit", "evacuated")
-                if mv.get("alive") is False and not evacuated:
-                    self.expedition_lost += 1
-                elif mv and mv.get("reason") == "recalled":
-                    self.expedition_lost += 1
-                elif evacuated or (mv.get("alive") is True and mv.get("completed") is True
-                                   and mv.get("action") in ("move", "dash") and mv.get("position")):
+                if evacuated:
                     self.expedition_evacuated += 1
                     self.estimated_score += 1 + 15 * old_m.coins
-                    if mv and mv.get("position"):
+                    if mv.get("position"):
                         ex, ey = int(mv["position"][0]), int(mv["position"][1])
-                        self._set_cell(ex, ey, EXIT)
-                        self.center_x = float(ex)
-                        self.center_y = float(ey)
-                        self.center_confidence = 100.0
+                        # Only trust exit coordinates near the arena center (never corrupt center from outer ring!)
+                        if self.arena_size is None or math.hypot(ex - (self.arena_size[0] - 1) / 2.0, ey - (self.arena_size[1] - 1) / 2.0) <= 40.0:
+                            self._set_cell(ex, ey, EXIT)
+                            self.center_x = float(ex)
+                            self.center_y = float(ey)
+                            self.center_confidence = 100.0
+                else:
+                    self.expedition_lost += 1
         # If squad just wiped/finished expedition, apply penalty estimate
         if prev_ids and not cur_ids and self.expedition_lost > 0:
             pen = math.ceil(self.estimated_score * 0.005 * self.expedition_lost)

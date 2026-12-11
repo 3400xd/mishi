@@ -450,6 +450,7 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         self.assertEqual(w0_cmd["facing"], "left")
 
     def test_wolfpack_full_pocket_carrier_peels_off_to_deliver(self):
+        from config import EXIT
         world = WorldState(round_id="r_wp_coin")
         world.arena_size = (823, 823)
         world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
@@ -469,8 +470,40 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         for mid in world.mice:
             world.mouse_left_spawn[mid] = True
         brain = SquadBrain(mode="wolfpack")
+        # Without known exit, wolfpack keeps all 5 mice in the combat phalanx
+        self.assertFalse(brain._should_evacuate(world, world.mice["w0"], turns_left=500))
+        # Once exit is known, loaded carrier delivers coins immediately!
+        world._set_cell(411, 411, EXIT)
+        brain._evac_decisions.clear()
         self.assertTrue(brain._should_evacuate(world, world.mice["w0"], turns_left=500))
         self.assertFalse(brain._should_evacuate(world, world.mice["w1"], turns_left=500))
+
+    def test_outer_ring_death_never_corrupts_center_or_fake_exit(self):
+        world = WorldState(round_id="r_nofake")
+        world.update({
+            "roundId": "r_nofake",
+            "turnNo": 10,
+            "size": [253, 253],
+            "mice": [
+                {"id": "m1", "position": [200, 215], "facing": "right", "hp": 50, "speed": 5},
+                {"id": "m2", "position": [201, 215], "facing": "right", "hp": 100, "speed": 5},
+            ],
+        }, 1000.0)
+        # Next turn m1 disappears with completed=True, alive=True (died simultaneously on outer ring)
+        world.update({
+            "roundId": "r_nofake",
+            "turnNo": 11,
+            "size": [253, 253],
+            "mice": [
+                {"id": "m2", "position": [202, 215], "facing": "right", "hp": 100, "speed": 5},
+            ],
+            "moves": [
+                {"mouseId": "m1", "action": "dash", "completed": True, "alive": True, "position": [200, 215]},
+            ],
+        }, 1001.5)
+        self.assertEqual(world.exit_cells, set())
+        self.assertAlmostEqual(world.center_x, 126.0, places=1)
+        self.assertAlmostEqual(world.center_y, 126.0, places=1)
 
     def test_dash_skips_occupied_pre_and_prioritizes_guaranteed_kill_pass1(self):
         world = WorldState(round_id="r_p1")
@@ -676,11 +709,11 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         self.assertIsNotNone(target)
         self.assertIn(target.id, {"e_b1", "e_b2"})
 
-        # After 20 empty patrol turns, patrol_dir flips to sweep counter-flow
+        # After 45 empty patrol turns, patrol_dir flips to sweep counter-flow
         world.enemies.clear()
         brain.round_id = "r_v21"
         brain.patrol_dir = 1
-        brain.empty_patrol_turns = 19
+        brain.empty_patrol_turns = 44
         brain.last_dir_flip_turn = 10
         world.turn_no = 101
         for mid in world.mice:
