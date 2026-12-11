@@ -380,6 +380,34 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         brain.scout_id = "d1"
         self.assertFalse(brain._should_recall(world, turns_left=300))
 
+    def test_wolfpack_keeps_all_five_hunters_and_dashes_with_coins(self):
+        world = WorldState(round_id="r_wp")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, 411] for x in range(795, 815)]
+        world.update({
+            "roundId": "r_wp",
+            "turnNo": 50,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": f"w{i}", "position": [800 + i, 411], "facing": "right", "hp": 100, "speed": 5,
+                 "pocket": {"coins": 2, "cheese": 0}, "dashCooldown": 0}
+                for i in range(5)
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "evil", "position": [808, 411], "facing": "right", "hp": 50, "speed": 5,
+                 "dashCooldown": 0, "seenBy": ["w0", "w1", "w2", "w3", "w4"]}
+            ],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        cmd = brain.decide(world, 1000.0)
+        self.assertNotIn("DIVE_CENTER", brain.mouse_roles.values())
+        self.assertIn("DASH_KILL", brain.mouse_roles.values())
+        self.assertTrue(any(m.get("target") == "e1" for m in cmd["mice"]))
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):

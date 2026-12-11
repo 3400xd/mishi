@@ -205,7 +205,7 @@ class SquadBrain:
         scout_set = set(self.scout_ids)
         carriers = {m.id for m in all_stable if self._should_evacuate(world, m, turns_left)}
         if self.mode == "wolfpack":
-            hunter_list = all_stable[:-1] if len(all_stable) == 5 and not world.exit_cells else all_stable
+            hunter_list = all_stable
         else:
             eligible = [m for m in all_stable if m.id not in carriers and m.id not in scout_set]
             hunter_list = eligible[:-1] if self.mode == "hybrid" and len(eligible) == 5 and not world.exit_cells else eligible
@@ -300,7 +300,8 @@ class SquadBrain:
                 break
 
         protected = carriers | set(commands)
-        protected.update(m.id for m in world.mice.values() if m.coins >= 2)
+        if self.mode != "wolfpack":
+            protected.update(m.id for m in world.mice.values() if m.coins >= 2)
         protected.update(scout_set)
         reserved_dash_ends.update(reserved_move_ends)
         dash_cmds = self._plan_dashes(world, threats, hunter_ids, reserved_dash_ends, protected)
@@ -556,7 +557,8 @@ class SquadBrain:
         if n == 0 or n > 2 or turns_left < 95:
             return False
         if any(m.coins for m in world.mice.values()):
-            return False
+            if self.mode != "wolfpack" or world.exit_cells:
+                return False
         penalty = math.ceil(world.estimated_score * 0.005 * (world.expedition_lost + n))
         if self.mode == "adaptive":
             # NEVER self-recall live divers or mice already inside the maze — let them
@@ -1088,7 +1090,7 @@ class SquadBrain:
         near_13 = [e for e in close_enemies if abs(e.x - m.x) + abs(e.y - m.y) <= 13]
         wounded_kite = (
             bool(near_13)
-            and (m.hp <= (50 if self.mode == "adaptive" else 30))
+            and m.hp <= 50
             and m.armor == 0
             and m.cheese == 0
         )
@@ -1197,10 +1199,23 @@ class SquadBrain:
                         end_facing = DELTA_TO_DIR.get((px - prev_x, py - prev_y), m.facing)
                         fdx, fdy = DIRS[end_facing]
 
-                        # Distance to predicted enemy position (we want 2..6 cells: inside 8-cell dash range!)
+                        # Distance to predicted enemy position:
+                        # If dash is ready -> 2..5 cells (inside 8-cell dash range for next-turn execution!).
+                        # If dash is on cooldown & enemy can dash & no armor -> hover safely at 9.5 cells
+                        # (just outside enemy 8-cell dash range, ready to re-engage the instant CD expires!).
                         md_pred = abs(pred_x - px) + abs(pred_y - py)
                         md_now = abs(target_e.x - px) + abs(target_e.y - py)
-                        dist_score = -abs(md_pred - 3.5) * 8.0 - md_now * 2.0
+                        cd_spacing = (
+                            self.mode == "wolfpack"
+                            and m.dash_cooldown > 0
+                            and m.armor == 0
+                            and m.immunity_turns == 0
+                            and target_e.dash_cooldown == 0
+                        )
+                        if cd_spacing:
+                            dist_score = -abs(md_pred - 9.5) * 9.0 + min(md_now, 10) * 3.0
+                        else:
+                            dist_score = -abs(md_pred - 3.5) * 8.0 - md_now * 2.0
 
                         # 180-deg forward vision & dash alignment bonus!
                         in_cone = ((pred_x - px) * fdx + (pred_y - py) * fdy) >= 0
