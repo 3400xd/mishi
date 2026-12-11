@@ -472,6 +472,38 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         self.assertTrue(brain._should_evacuate(world, world.mice["w0"], turns_left=500))
         self.assertFalse(brain._should_evacuate(world, world.mice["w1"], turns_left=500))
 
+    def test_dash_skips_occupied_pre_and_prioritizes_guaranteed_kill_pass1(self):
+        world = WorldState(round_id="r_p1")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, y] for x in range(795, 815) for y in (410, 411, 412)]
+        world.update({
+            "roundId": "r_p1",
+            "turnNo": 60,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [800, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+                # w1 stands on (805, 411) which is `pre` for e_blocked at (806, 411)
+                {"id": "w1", "position": [805, 411], "facing": "up", "hp": 100, "speed": 5, "dashCooldown": 2},
+                {"id": "w2", "position": [798, 411], "facing": "left", "hp": 100, "speed": 5, "dashCooldown": 2},
+            ],
+            "enemy": [
+                # e_blocked has pre=(805, 411) occupied by ally w1 -> must NOT dash into w1!
+                {"id": "e_blocked", "teamId": "t1", "position": [806, 411], "facing": "right", "hp": 50,
+                 "speed": 5, "dashCooldown": 0, "seenBy": ["w0"], "equipment": {"boots": 1}},
+                # e_kill is 50 HP with open pre=(804, 412) -> w0 MUST take the guaranteed 1-turn kill!
+                {"id": "e_kill", "teamId": "t2", "position": [805, 412], "facing": "right", "hp": 50,
+                 "speed": 5, "dashCooldown": 0, "seenBy": ["w0"]},
+            ],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        cmd = brain.decide(world, 1000.0)
+        w0_cmd = next(c for c in cmd["mice"] if c["id"] == "w0")
+        self.assertEqual(w0_cmd.get("target"), "e_kill")
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):

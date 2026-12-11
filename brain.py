@@ -263,7 +263,8 @@ class SquadBrain:
             exploring = mid in scout_set or mid in carriers
             if m.cheese >= 1 and (m.hp <= 55 or (exploring and not m.cap and m.hp <= 75)):
                 danger_now = threat_info is not None and threat_info["max_dmg"] >= m.hp
-                if danger_now or m.hp <= 50 or (exploring and not m.cap and m.hp <= 75):
+                spare_cheese_topup = m.cheese >= 2 and m.hp <= 55
+                if danger_now or m.hp <= 50 or spare_cheese_topup or (exploring and not m.cap and m.hp <= 75):
                     eat = 2 if (m.cheese >= 2 and m.hp <= 30 and danger_now) else 1
                     commands[mid] = {"id": mid, "heal": eat}
                     reserved_move_ends.add(m.pos)
@@ -709,10 +710,15 @@ class SquadBrain:
                     continue
                 pre = (e.x - fx, e.y - fy)
                 if self.escort and m.id == self.escort.guard.id:
-                    if (not self.escort.permits_dash(e, pre) or pre in world.exit_cells
-                            or any(ally.pos == pre and ally.id != m.id for ally in world.mice.values())):
+                    if not self.escort.permits_dash(e, pre) or pre in world.exit_cells:
                         continue
                 elif self.escort and pre in (self.escort.guard.pos, self.escort.courier.pos):
+                    continue
+                # Step 4 (dashes) runs BEFORE step 7 (normal moves): any other ally or enemy
+                # currently standing on `pre` will collide and abort this dash (0 damage, 4-turn CD wasted!).
+                if any(ally.pos == pre and ally.id != m.id for ally in world.mice.values()):
+                    continue
+                if any(oe.pos == pre and oe.id != e.id for oe in world.enemies.values()):
                     continue
                 if abs(m.x - pre[0]) + abs(m.y - pre[1]) > max_r:
                     continue
@@ -760,14 +766,21 @@ class SquadBrain:
                 - 35.0 * e.armor
             )
 
-        for e in sorted((world.enemies[eid] for eid in options_by_enemy), key=enemy_priority, reverse=True):
+        sorted_enemies = sorted(
+            (world.enemies[eid] for eid in options_by_enemy),
+            key=enemy_priority,
+            reverse=True,
+        )
+        killed_enemies: set[str] = set()
+
+        def _pick_combo(e: EnemyState) -> tuple[list[DashOption], list[DashOption], int]:
             opts = [
                 o
                 for o in options_by_enemy[e.id]
                 if o.mouse_id not in used_mice and o.stop_cell not in reserved_dash_ends
             ]
             if not opts:
-                continue
+                return [], [], 0
             opts.sort(
                 key=lambda o: (
                     -o.raw_damage,
@@ -777,7 +790,6 @@ class SquadBrain:
                     -world.mice[o.mouse_id].hp,
                 )
             )
-
             armor_hits = e.armor
             chosen: list[DashOption] = []
             local_stops: set[tuple[int, int]] = set()
@@ -794,37 +806,49 @@ class SquadBrain:
                     dmg_sum = 0
                 if dmg_sum >= e.hp:
                     break
+            return opts, chosen, dmg_sum
 
-            # 1) GUARANTEED 1-TURN KILL!
-            if dmg_sum >= e.hp:
-                if len(chosen) == 1 and dmg_sum <= 30:
-                    other_teams_near = any(
-                        oe.team_id != e.team_id and abs(oe.x - e.x) + abs(oe.y - e.y) <= 9
-                        for oe in world.enemies.values()
-                        if oe.id != e.id
-                    )
-                    if other_teams_near:
-                        for o in opts:
-                            if o.mouse_id != chosen[0].mouse_id and o.stop_cell not in local_stops and not o.boost:
-                                chosen.append(o)
-                                local_stops.add(o.stop_cell)
-                                break
+        # PASS 1: GUARANTEED 1-TURN EXECUTIONS FIRST (never spend mice on openers before securing every kill!)
+        for e in sorted_enemies:
+            opts, chosen, dmg_sum = _pick_combo(e)
+            if dmg_sum < e.hp:
+                continue
+            local_stops = {o.stop_cell for o in chosen}
+            if len(chosen) == 1 and dmg_sum <= 30:
+                other_teams_near = any(
+                    oe.team_id != e.team_id and abs(oe.x - e.x) + abs(oe.y - e.y) <= 9
+                    for oe in world.enemies.values()
+                    if oe.id != e.id
+                )
+                if other_teams_near:
+                    for o in opts:
+                        if o.mouse_id != chosen[0].mouse_id and o.stop_cell not in local_stops and not o.boost:
+                            chosen.append(o)
+                            local_stops.add(o.stop_cell)
+                            break
 
-                for o in chosen:
-                    cmd: dict[str, Any] = {
-                        "id": o.mouse_id,
-                        "target": o.enemy_id,
-                        "path": [[p[0], p[1]] for p in o.path],
-                    }
-                    if o.boost:
-                        cmd["boost"] = True
-                    dash_cmds[o.mouse_id] = cmd
-                    self.last_dash_targets[o.mouse_id] = (e.id, e.pos)
-                    used_mice.add(o.mouse_id)
-                    reserved_dash_ends.add(o.stop_cell)
+            for o in chosen:
+                cmd: dict[str, Any] = {
+                    "id": o.mouse_id,
+                    "target": o.enemy_id,
+                    "path": [[p[0], p[1]] for p in o.path],
+                }
+                if o.boost:
+                    cmd["boost"] = True
+                dash_cmds[o.mouse_id] = cmd
+                self.last_dash_targets[o.mouse_id] = (e.id, e.pos)
+                used_mice.add(o.mouse_id)
+                reserved_dash_ends.add(o.stop_cell)
+            killed_enemies.add(e.id)
+
+        # PASS 2: SAFE HIGH-DAMAGE WOLF-PACK OPENERS WITH REMAINING MICE
+        for e in sorted_enemies:
+            if e.id in killed_enemies:
+                continue
+            _, chosen, _ = _pick_combo(e)
+            if not chosen:
                 continue
 
-            # 2) WOLF-PACK CHAIN-DASH OPENER!
             nearby_allies = sum(
                 1
                 for om in world.mice.values()
@@ -833,7 +857,7 @@ class SquadBrain:
                 and abs(om.x - e.x) + abs(om.y - e.y) <= 18
             )
             for o in chosen:
-                if o.mouse_id in used_mice:
+                if o.mouse_id in used_mice or o.stop_cell in reserved_dash_ends:
                     continue
                 m = world.mice[o.mouse_id]
                 if o.boost or m.immunity_turns >= 2:
@@ -1288,16 +1312,29 @@ class SquadBrain:
 
                         # Dash strike damage alignment bonus (facing == target_e.facing => 50-dmg backstab!)
                         strike_bonus = 28.0 if end_facing == target_e.facing else (12.0 if end_facing != OPPOSITE_DIR.get(target_e.facing) else 0.0)
-                        # Behind enemy bonus (safe from counter-dash!)
+                        # Behind enemy bonus (invisible to enemy 180-deg cone + safe from counter-dash!)
                         behind_enemy = ((px - target_e.x) * efx + (py - target_e.y) * efy) < 0
-                        behind_bonus = 22.0 if behind_enemy else 0.0
+                        behind_bonus = (42.0 if end_facing == target_e.facing else 24.0) if behind_enemy else 0.0
+
+                        # Penalty for exposing our BACK (50-dmg backstab!) to any armed enemy in dash range!
+                        back_exposed = False
+                        if m.armor == 0 and m.immunity_turns == 0:
+                            for oe in world.enemies.values():
+                                if oe.dash_cooldown > 1:
+                                    continue
+                                oefx, oefy = DIRS.get(oe.facing, (0, 0))
+                                if (px - oe.x) * oefx + (py - oe.y) * oefy >= 0:
+                                    if end_facing == oe.facing and abs(px - oe.x) + abs(py - oe.y) <= oe.max_dash_range + 2:
+                                        back_exposed = True
+                                        break
+                        back_pen = -55.0 if back_exposed else 0.0
 
                         # CRITICAL: Teammate LOS occlusion & spacing check!
                         occluded = self._ally_blocks_los(px, py, target_e.x, target_e.y, reserved_ends)
                         los_pen = -65.0 if occluded else 0.0
                         crowd_pen = sum(-18.0 for ax, ay in reserved_ends if abs(ax - px) + abs(ay - py) <= 1)
 
-                        sc = dist_score + cone_bonus + strike_bonus + behind_bonus + los_pen + crowd_pen + d * 1.5
+                        sc = dist_score + cone_bonus + strike_bonus + behind_bonus + back_pen + los_pen + crowd_pen + d * 1.5
                         if sc > best_sc:
                             best_sc = sc
                             best_end = (px, py)
