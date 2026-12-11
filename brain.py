@@ -336,6 +336,11 @@ class SquadBrain:
         dash_cmds = self._plan_dashes(world, threats, hunter_ids, reserved_dash_ends, protected)
         for mid, cmd in dash_cmds.items():
             commands[mid] = cmd
+            # Record dash travel path (all steps before enemy target cell) so process_feedback
+            # learns hidden spawn walls, walls, hatches, and teleports hit during dashes!
+            raw_path = cmd.get("path") or []
+            if len(raw_path) >= 2:
+                new_last_paths[mid] = [(int(p[0]), int(p[1])) for p in raw_path[:-1]]
             self.mouse_roles[mid] = "ESCORT_DASH" if self.escort and mid == self.escort.guard.id else "DASH_KILL"
         reserved_move_ends.update(reserved_dash_ends)
         if self.escort and self.escort.guard.id not in commands:
@@ -865,31 +870,43 @@ class SquadBrain:
                 if o.mouse_id in used_mice or o.stop_cell in reserved_dash_ends:
                     continue
                 m = world.mice[o.mouse_id]
-                if o.boost or m.immunity_turns >= 2:
+                threat = threats.get(m.id)
+                # If this mouse is ALREADY doomed to die on step 5 (even after DEFEND_TURN) and has
+                # no armor, let it fire a full last-stand dash on step 4 (even boosted — cheese drops anyway!).
+                doomed_last_stand = (
+                    threat is not None
+                    and m.armor == 0
+                    and m.immunity_turns == 0
+                    and threat["front_dmg"] >= m.hp
+                )
+                if not doomed_last_stand and (o.boost or m.immunity_turns >= 2):
                     continue
                 efx, efy = DIRS.get(e.facing, (0, 0))
                 enemy_facing_away = (m.x - e.x) * efx + (m.y - e.y) * efy < 0
                 safe_from_retaliation = (m.id not in threats) and (e.dash_cooldown > 0 or enemy_facing_away)
-                if not safe_from_retaliation and (m.hp < 70 or nearby_allies < 2):
-                    continue
-                # Avoid jumping into 1v3+ enemy clusters on a non-lethal opener dash!
-                enemy_backup = sum(
-                    1
-                    for oe in world.enemies.values()
-                    if oe.id != e.id
-                    and oe.dash_cooldown == 0
-                    and abs(oe.x - o.stop_cell[0]) + abs(oe.y - o.stop_cell[1]) <= oe.max_dash_range + 2
-                )
-                if enemy_backup >= 2 and nearby_allies <= enemy_backup and m.armor == 0:
-                    continue
-                if m.hp <= 50 and m.armor == 0 and enemy_backup >= 1:
-                    continue
-                if self.mode == "adaptive" and not safe_from_retaliation and nearby_allies < enemy_backup:
-                    continue
+                if not doomed_last_stand:
+                    if not safe_from_retaliation and (m.hp < 70 or nearby_allies < 2):
+                        continue
+                    # Avoid jumping into 1v3+ enemy clusters on a non-lethal opener dash!
+                    enemy_backup = sum(
+                        1
+                        for oe in world.enemies.values()
+                        if oe.id != e.id
+                        and oe.dash_cooldown == 0
+                        and abs(oe.x - o.stop_cell[0]) + abs(oe.y - o.stop_cell[1]) <= oe.max_dash_range + 2
+                    )
+                    if enemy_backup >= 2 and nearby_allies <= enemy_backup and m.armor == 0:
+                        continue
+                    if m.hp <= 50 and m.armor == 0 and enemy_backup >= 1:
+                        continue
+                    if self.mode == "adaptive" and not safe_from_retaliation and nearby_allies < enemy_backup:
+                        continue
                 is_hunter = m.id in hunter_ids
 
                 take_opener = False
-                if self.escort and m.id == self.escort.guard.id and safe_from_retaliation:
+                if doomed_last_stand:
+                    take_opener = True
+                elif self.escort and m.id == self.escort.guard.id and safe_from_retaliation:
                     take_opener = True
                 elif o.raw_damage >= 50:
                     take_opener = True
@@ -899,11 +916,14 @@ class SquadBrain:
                     take_opener = True
 
                 if take_opener:
-                    dash_cmds[o.mouse_id] = {
+                    cmd_op: dict[str, Any] = {
                         "id": o.mouse_id,
                         "target": o.enemy_id,
                         "path": [[p[0], p[1]] for p in o.path],
                     }
+                    if o.boost:
+                        cmd_op["boost"] = True
+                    dash_cmds[o.mouse_id] = cmd_op
                     self.last_dash_targets[o.mouse_id] = (e.id, e.pos)
                     used_mice.add(o.mouse_id)
                     reserved_dash_ends.add(o.stop_cell)
@@ -1203,6 +1223,7 @@ class SquadBrain:
 
         R = world.radius_est
         best_pos: tuple[int, int] | None = None
+        best_prev: tuple[int, int] | None = None
         best_sc = -1e9
         for idx, d in dist_idx.items():
             if d == 0 or d > m.speed:
@@ -1212,13 +1233,30 @@ class SquadBrain:
                 continue
             if world.dist_to_center(px, py) < R - 20.0:
                 continue
-            min_ed = min(abs(e.x - px) + abs(e.y - py) for e in close_enemies)
-            sc = min_ed * 3.0 + d
-            if sc > best_sc:
-                best_sc = sc
-                best_pos = (px, py)
-        if best_pos is not None:
-            path = reconstruct_idx_path(parent_idx, m.pos, best_pos)
+            closest_e = min(close_enemies, key=lambda e: abs(e.x - px) + abs(e.y - py))
+            min_ed = abs(closest_e.x - px) + abs(closest_e.y - py)
+            # Check all 4 approach neighbors so retreating mice don't expose their back at <= 11 cells!
+            for ndx, ndy in NEIGHBORS:
+                nx, ny = px + ndx, py + ndy
+                if not world.in_bounds(nx, ny):
+                    continue
+                nd = dist_idx.get(ny * STRIDE + nx)
+                if nd is None or nd + 1 > m.speed:
+                    continue
+                end_facing = DELTA_TO_DIR.get((px - nx, py - ny), m.facing)
+                face_bonus = 0.0
+                if min_ed <= 11:
+                    if end_facing == closest_e.facing:
+                        face_bonus = -6.0  # avoid exposing 50-dmg back!
+                    elif end_facing == OPPOSITE_DIR.get(closest_e.facing):
+                        face_bonus = 4.0   # face enemy (20-dmg front!)
+                sc = min_ed * 3.0 + (nd + 1) * 0.5 + face_bonus
+                if sc > best_sc:
+                    best_sc = sc
+                    best_pos = (px, py)
+                    best_prev = (nx, ny)
+        if best_pos is not None and best_prev is not None:
+            path = reconstruct_idx_path(parent_idx, m.pos, best_prev) + [best_pos]
             step_path = self._finalize_turn_path(world, m, path, reserved_ends, stop_for_loot=True)
             if step_path:
                 return (
@@ -1273,11 +1311,14 @@ class SquadBrain:
                 pred_x, pred_y = self._predict_enemy_pos(world, target_e)
                 efx, efy = DIRS.get(target_e.facing, (0, 0))
 
-                # Evaluate ALL unreserved reachable end cells within 1..m.speed steps!
+                # Evaluate ALL unreserved reachable end cells AND ALL 4 approach directions!
+                # Checking every neighbor (nx, ny) with dist[nx, ny] + 1 <= m.speed lets any mouse
+                # finish on (px, py) with the exact `end_facing` needed for a 4-sided 110-HP pincer!
                 if ed <= 18:
                     taken_facings = getattr(self, "_turn_hunt_facings", {}).get(target_e.id, set())
                     p1_dir, p2_dir = PERP_DIRS.get(target_e.facing, ("left", "right"))
                     best_end: tuple[int, int] | None = None
+                    best_prev: tuple[int, int] | None = None
                     best_end_facing: str | None = None
                     best_sc = -1e18
                     for idx, d in dist_idx.items():
@@ -1290,16 +1331,6 @@ class SquadBrain:
                         if dc < R - 20.0:
                             continue
 
-                        # Determine exact `end_facing` after stepping from parent -> (px, py)!
-                        pidx = parent_idx[idx]
-                        prev_x, prev_y = pidx % STRIDE, pidx // STRIDE
-                        end_facing = DELTA_TO_DIR.get((px - prev_x, py - prev_y), m.facing)
-                        fdx, fdy = DIRS[end_facing]
-
-                        # Distance to predicted enemy position:
-                        # If dash is ready -> 2..5 cells (inside 8-cell dash range for next-turn execution!).
-                        # If dash is on cooldown & enemy can dash & no armor -> hover safely at 9.5 cells
-                        # (just outside enemy 8-cell dash range, ready to re-engage the instant CD expires!).
                         md_pred = abs(pred_x - px) + abs(pred_y - py)
                         md_now = abs(target_e.x - px) + abs(target_e.y - py)
                         cd_spacing = (
@@ -1314,57 +1345,75 @@ class SquadBrain:
                         else:
                             dist_score = -abs(md_pred - 3.5) * 8.0 - md_now * 2.0
 
-                        # 180-deg forward vision & dash alignment bonus!
-                        in_cone = ((pred_x - px) * fdx + (pred_y - py) * fdy) >= 0
-                        cone_bonus = 35.0 if in_cone else -40.0
-
-                        # 4-SIDED PINCER ALIGNMENT!
-                        # Two allies with the SAME facing share one `pre` cell and CANNOT both dash `target_e`!
-                        # Spread squad across back (50 dmg) + left flank (30) + right flank (30) = 110 HP 1-turn kill!
-                        if end_facing not in taken_facings:
-                            if end_facing == target_e.facing:
-                                strike_bonus = 55.0
-                            elif end_facing in (p1_dir, p2_dir):
-                                strike_bonus = 42.0
-                            else:
-                                strike_bonus = 18.0
-                        else:
-                            strike_bonus = -25.0
-
-                        # Behind enemy bonus (invisible to enemy 180-deg cone + safe from counter-dash!)
                         behind_enemy = ((px - target_e.x) * efx + (py - target_e.y) * efy) < 0
-                        behind_bonus = (32.0 if end_facing == target_e.facing else 20.0) if behind_enemy else 0.0
-
-                        # Penalty for exposing our BACK (50-dmg backstab!) to any armed enemy in dash range!
-                        back_exposed = False
-                        if m.armor == 0 and m.immunity_turns == 0:
-                            for oe in world.enemies.values():
-                                if oe.dash_cooldown > 1:
-                                    continue
-                                oefx, oefy = DIRS.get(oe.facing, (0, 0))
-                                if (px - oe.x) * oefx + (py - oe.y) * oefy >= 0:
-                                    if end_facing == oe.facing and abs(px - oe.x) + abs(py - oe.y) <= oe.max_dash_range + 2:
-                                        back_exposed = True
-                                        break
-                        back_pen = -55.0 if back_exposed else 0.0
-
-                        # CRITICAL: Teammate LOS occlusion & spacing check!
                         occluded = self._ally_blocks_los(px, py, target_e.x, target_e.y, reserved_ends)
                         los_pen = -65.0 if occluded else 0.0
                         crowd_pen = sum(-18.0 for ax, ay in reserved_ends if abs(ax - px) + abs(ay - py) <= 1)
 
-                        sc = dist_score + cone_bonus + strike_bonus + behind_bonus + back_pen + los_pen + crowd_pen + d * 1.5
-                        if sc > best_sc:
-                            best_sc = sc
-                            best_end = (px, py)
-                            best_end_facing = end_facing
+                        # Try all 4 orthogonal entry neighbors (nx, ny) -> (px, py) within m.speed steps!
+                        for ndx, ndy in NEIGHBORS:
+                            nx, ny = px + ndx, py + ndy
+                            if not world.in_bounds(nx, ny):
+                                continue
+                            nd = dist_idx.get(ny * STRIDE + nx)
+                            if nd is None or nd + 1 > m.speed:
+                                continue
+                            if not m.cap and ((nx, ny), (px, py)) in world.ball_danger_edges:
+                                continue
+                            end_facing = DELTA_TO_DIR.get((px - nx, py - ny), m.facing)
+                            fdx, fdy = DIRS[end_facing]
 
-                    if best_end is not None:
-                        path = reconstruct_idx_path(parent_idx, m.pos, best_end)
+                            # 180-deg forward vision & dash alignment bonus!
+                            in_cone = ((pred_x - px) * fdx + (pred_y - py) * fdy) >= 0
+                            cone_bonus = 35.0 if in_cone else -40.0
+
+                            # 4-SIDED PINCER ALIGNMENT!
+                            # Spread squad across back (50 dmg) + left flank (30) + right flank (30) = 110 HP 1-turn kill!
+                            if end_facing not in taken_facings:
+                                if end_facing == target_e.facing:
+                                    strike_bonus = 55.0
+                                elif end_facing in (p1_dir, p2_dir):
+                                    strike_bonus = 42.0
+                                else:
+                                    strike_bonus = 18.0
+                            else:
+                                strike_bonus = -25.0
+
+                            behind_bonus = (32.0 if end_facing == target_e.facing else 20.0) if behind_enemy else 0.0
+
+                            # Penalty for exposing our BACK (50-dmg backstab!) to any armed enemy in dash range!
+                            back_exposed = False
+                            if m.armor == 0 and m.immunity_turns == 0:
+                                for oe in world.enemies.values():
+                                    if oe.dash_cooldown > 1:
+                                        continue
+                                    oefx, oefy = DIRS.get(oe.facing, (0, 0))
+                                    if (px - oe.x) * oefx + (py - oe.y) * oefy >= 0:
+                                        if end_facing == oe.facing and abs(px - oe.x) + abs(py - oe.y) <= oe.max_dash_range + 2:
+                                            back_exposed = True
+                                            break
+                            back_pen = -55.0 if back_exposed else 0.0
+
+                            sc = (
+                                dist_score + cone_bonus + strike_bonus + behind_bonus
+                                + back_pen + los_pen + crowd_pen + (nd + 1) * 1.2
+                            )
+                            if sc > best_sc:
+                                best_sc = sc
+                                best_end = (px, py)
+                                best_prev = (nx, ny)
+                                best_end_facing = end_facing
+
+                    if best_end is not None and best_prev is not None:
+                        path = reconstruct_idx_path(parent_idx, m.pos, best_prev) + [best_end]
                         step_path = self._finalize_turn_path(world, m, path, reserved_ends, stop_for_loot=True)
                         if step_path:
-                            if best_end_facing is not None:
-                                getattr(self, "_turn_hunt_facings", {}).setdefault(target_e.id, set()).add(best_end_facing)
+                            actual_end_facing = DELTA_TO_DIR.get(
+                                (step_path[-1][0] - (step_path[-2][0] if len(step_path) >= 2 else m.x),
+                                 step_path[-1][1] - (step_path[-2][1] if len(step_path) >= 2 else m.y)),
+                                best_end_facing or m.facing,
+                            )
+                            getattr(self, "_turn_hunt_facings", {}).setdefault(target_e.id, set()).add(actual_end_facing)
                             self.mouse_goals[m.id] = best_end
                             return (
                                 {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},

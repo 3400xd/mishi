@@ -538,6 +538,73 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         world.expedition_lost = 3
         self.assertFalse(brain._should_recall(world, turns_left=400))
 
+    def test_dash_records_path_so_spawn_wall_is_learned(self):
+        from config import SPAWN
+        world = WorldState(round_id="r_dspawn")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, 411] for x in range(800, 810)]
+        world.update({
+            "roundId": "r_dspawn",
+            "turnNo": 50,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [800, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+                {"id": "w1", "position": [799, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 2},
+                {"id": "w2", "position": [798, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 2},
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "t1", "position": [805, 411], "facing": "right", "hp": 50,
+                 "speed": 5, "dashCooldown": 0, "seenBy": ["w0"]},
+            ],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        brain.decide(world, 1000.0)
+        self.assertIn("w0", brain.last_paths)
+        self.assertEqual(brain.last_paths["w0"], [(801, 411), (802, 411), (803, 411), (804, 411)])
+        # Next turn server reports dash stopped by spawn after 2 steps -> (803, 411) marked SPAWN!
+        world.update({
+            "roundId": "r_dspawn",
+            "turnNo": 51,
+            "moves": [{"mouseId": "w0", "action": "dash", "steps": 2, "reason": "spawn", "position": [802, 411]}],
+        }, 1001.5)
+        brain.process_feedback(world)
+        self.assertEqual(world.cell_type(803, 411), SPAWN)
+
+    def test_doomed_low_hp_mouse_fires_last_stand_dash(self):
+        world = WorldState(round_id="r_doomed")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, y] for x in range(795, 815) for y in (410, 411, 412)]
+        world.update({
+            "roundId": "r_doomed",
+            "turnNo": 70,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                # 15 HP mouse surrounded by 2 armed enemies (front_dmg >= 20 -> doomed!)
+                {"id": "w0", "position": [805, 411], "facing": "right", "hp": 15, "speed": 5, "dashCooldown": 0},
+                {"id": "w1", "position": [796, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 2},
+                {"id": "w2", "position": [797, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 2},
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "t1", "position": [809, 411], "facing": "left", "hp": 100,
+                 "speed": 5, "dashCooldown": 0, "seenBy": ["w0"]},
+                {"id": "e2", "teamId": "t1", "position": [801, 411], "facing": "right", "hp": 100,
+                 "speed": 5, "dashCooldown": 0, "seenBy": ["w0"]},
+            ],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        cmd = brain.decide(world, 1000.0)
+        w0_cmd = next(c for c in cmd["mice"] if c["id"] == "w0")
+        self.assertEqual(w0_cmd.get("target"), "e1")
+        self.assertEqual(brain.mouse_roles["w0"], "DASH_KILL")
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):
