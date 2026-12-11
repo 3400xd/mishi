@@ -25,6 +25,8 @@ from pathfinding import (
 )
 from world import EnemyState, GRID_SIZE, LootItem, MouseState, STRIDE, WorldState
 
+ESCORT_MIN_COINS = 2
+
 PERP_DIRS = {
     "up": ("left", "right"),
     "down": ("right", "left"),
@@ -406,7 +408,7 @@ class SquadBrain:
                 travel_turns = math.ceil(known_distance / speed)
                 if travel_turns > turns_left:
                     continue
-                if m.coins >= 5:
+                if m.coins >= ESCORT_MIN_COINS:
                     goal = min(pos for pos in world.exit_cells
                                if distances.get(pos[1] * STRIDE + pos[0]) == known_distance)
                     self.delivery_routes[m.id] = reconstruct_idx_path(parents, m.pos, goal)
@@ -430,11 +432,11 @@ class SquadBrain:
                     for idx, d in distances.items()
                 ):
                     continue
-            if not committed and m.id in threats and not (m.coins >= 5 and math.isfinite(known_distance)):
+            if not committed and m.id in threats and not (m.coins >= ESCORT_MIN_COINS and math.isfinite(known_distance)):
                 continue
             value_per_turn = (15 * m.coins + 1) / max(1, travel_turns)
-            confirmed_full_load = m.coins >= 5 and math.isfinite(known_distance)
-            candidates.append((confirmed_full_load, committed, math.isfinite(known_distance),
+            escort_eligible = m.coins >= ESCORT_MIN_COINS and math.isfinite(known_distance)
+            candidates.append((escort_eligible, committed, math.isfinite(known_distance),
                                value_per_turn, m.id))
         if late_deliveries:
             return late_deliveries

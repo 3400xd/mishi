@@ -13,7 +13,7 @@ class EscortTests(unittest.TestCase):
             "cells": [[x, 30] for x in range(3, 32)],
             "evacuationCells": [[30, 30]],
             "mice": [
-                {"id": "courier", "position": [15, 30], "pocket": {"coins": 5}},
+                {"id": "courier", "position": [15, 30], "pocket": {"coins": 2}},
                 {"id": "guard", "position": [14, 30], "facing": "right"},
                 *[{"id": str(x), "position": [x, 30]} for x in (3, 4, 5)],
             ],
@@ -38,8 +38,8 @@ class EscortTests(unittest.TestCase):
         self.assertIsNone(self.brain.escort)
         self.assertFalse(self.brain.mouse_roles["guard"].startswith("ESCORT"))
 
-    def test_known_route_and_five_coins_required(self):
-        self.arena["mice"][0]["pocket"]["coins"] = 4
+    def test_known_route_and_two_coins_required(self):
+        self.arena["mice"][0]["pocket"]["coins"] = 1
         self.tick()
         self.assertIsNone(self.brain.escort)
         self.arena["mice"][0]["pocket"]["coins"] = 7
