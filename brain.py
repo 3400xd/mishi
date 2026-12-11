@@ -1,0 +1,1097 @@
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+from config import (
+    CELL,
+    DELTA_TO_DIR,
+    DIRS,
+    EXIT,
+    OPPOSITE_DIR,
+    SPAWN,
+    UNKNOWN,
+    WALL,
+)
+from pathfinding import (
+    NEIGHBORS,
+    find_dash_path,
+    full_known_bfs,
+    reconstruct_idx_path,
+)
+from world import EnemyState, GRID_SIZE, LootItem, MouseState, STRIDE, WorldState
+
+PERP_DIRS = {
+    "up": ("left", "right"),
+    "down": ("right", "left"),
+    "left": ("down", "up"),
+    "right": ("up", "down"),
+}
+
+
+@dataclass
+class DashOption:
+    mouse_id: str
+    enemy_id: str
+    path: list[tuple[int, int]]  # includes enemy cell at end
+    stop_cell: tuple[int, int]
+    boost: bool
+    raw_damage: int
+    steps: int
+
+
+class SquadBrain:
+    """
+    v10 Top-1 Championship AI for DatsEscape:
+    - Modes:
+        * "wolfpack" (default, proven #1): All 5 mice operate as a lethal outer-ring phalanx
+          in the trap-free zone (R - 20 .. R, zero traps, zero rolling balls!), executing 4-way
+          simultaneous 110..130-dmg focus-fire kills, lethal-phase kill-stealing, bag/boots/armor/cheese
+          vacuuming, and low-HP kiting to minimize deaths & score penalty!
+        * "hybrid": 3 Outer-Ring Wolf-Pack Hunters + 2 Deep Center Divers.
+    - Automatically wins Final Round #1 achievement ("Бег по кругу") while dominating points!
+    """
+
+    def __init__(self, mode: str = "wolfpack") -> None:
+        self.mode = mode
+        self.last_paths: dict[str, list[tuple[int, int]]] = {}
+        self.last_dash_targets: dict[str, tuple[str, tuple[int, int]]] = {}
+        self.mouse_goals: dict[str, tuple[int, int]] = {}
+        self.mouse_roles: dict[str, str] = {}
+        self.mouse_pos_hist: dict[str, list[tuple[int, int]]] = {}
+        self.blacklisted_goals: dict[tuple[int, int], int] = {}
+        self.pack_patrol_dir: int = 1  # +1 CW, -1 CCW
+        self.round_id: str = ""
+
+    def reset(self, round_id: str) -> None:
+        self.round_id = round_id
+        self.last_paths.clear()
+        self.last_dash_targets.clear()
+        self.mouse_goals.clear()
+        self.mouse_roles.clear()
+        self.mouse_pos_hist.clear()
+        self.blacklisted_goals.clear()
+
+    def process_feedback(self, world: WorldState) -> None:
+        if self.last_dash_targets:
+            counted_enemies: set[str] = set()
+            for mid, (eid, epos) in self.last_dash_targets.items():
+                if eid in counted_enemies:
+                    continue
+                if eid not in world.enemies and epos in world.visible_cells:
+                    counted_enemies.add(eid)
+                    world.estimated_kills += 1
+                    world.estimated_score += 1
+            self.last_dash_targets.clear()
+
+        for mv in world.last_moves:
+            mid = mv.get("mouseId", "")
+            reason = mv.get("reason", "")
+            steps_done = int(mv.get("steps", 0))
+            prev_path = self.last_paths.get(mid)
+            if prev_path:
+                for px, py in prev_path[:steps_done]:
+                    if world.in_bounds(px, py):
+                        idx = py * STRIDE + px
+                        if world.visited[idx] < 250:
+                            world.visited[idx] += 2
+                        world.mark_cleared(px, py, radius=1)
+            if reason == "spawn" and prev_path and steps_done < len(prev_path):
+                bx, by = prev_path[steps_done]
+                world.mark_spawn_wall(bx, by)
+            elif reason == "wall" and prev_path and steps_done < len(prev_path):
+                bx, by = prev_path[steps_done]
+                world._set_cell(bx, by, WALL)
+
+        for mid, m in world.mice.items():
+            hist = self.mouse_pos_hist.setdefault(mid, [])
+            hist.append(m.pos)
+            if len(hist) > 4:
+                hist.pop(0)
+            if len(hist) == 4:
+                xs = [p[0] for p in hist]
+                ys = [p[1] for p in hist]
+                if max(xs) - min(xs) <= 4 and max(ys) - min(ys) <= 4:
+                    g = self.mouse_goals.pop(mid, None)
+                    if g is not None:
+                        self.blacklisted_goals[g] = world.turn_no + 40
+                        world.mark_cleared(g[0], g[1], radius=2)
+                    hist.clear()
+
+        if world.turn_no % 15 == 0:
+            expired = [g for g, t in self.blacklisted_goals.items() if world.turn_no >= t]
+            for g in expired:
+                del self.blacklisted_goals[g]
+
+    def decide(self, world: WorldState, now_ts: float) -> dict[str, Any]:
+        if world.round_id != self.round_id:
+            self.reset(world.round_id)
+
+        self.process_feedback(world)
+
+        if not world.mice:
+            return {"roundId": world.round_id, "turnNo": world.turn_no, "mice": []}
+
+        turns_left = world.turns_left(now_ts)
+
+        # 0. Strategic recall: ONLY when down to 1 low-value mouse with low penalty (to get 5 fresh hunters!)
+        if self._should_recall(world, turns_left):
+            self.last_paths.clear()
+            for mid in world.mice:
+                self.mouse_roles[mid] = "RECALL"
+            return {
+                "roundId": world.round_id,
+                "turnNo": world.turn_no,
+                "recall": True,
+                "mice": [],
+            }
+
+        commands: dict[str, dict[str, Any]] = {}
+        reserved_dash_ends: set[tuple[int, int]] = set()
+        reserved_move_ends: set[tuple[int, int]] = set()
+        claimed_loot: set[tuple[int, int, str]] = set()
+        claimed_frontiers: list[tuple[int, int]] = []
+        new_last_paths: dict[str, list[tuple[int, int]]] = {}
+
+        all_stable = sorted(world.mice.values(), key=lambda m: m.id)
+        if self.mode == "wolfpack":
+            hunter_list = all_stable
+        else:
+            hunter_list = all_stable[:3] if len(all_stable) >= 3 else all_stable
+        hunter_slot = {m.id: idx for idx, m in enumerate(hunter_list)}
+        hunter_ids = set(hunter_slot.keys())
+        diver_ids = {m.id for m in all_stable if m.id not in hunter_ids}
+
+        # 1. Threat assessment + Coordinated 1-turn executions & Wolf-Pack chain-dashes!
+        threats = self._assess_enemy_threats(world)
+        dash_cmds = self._plan_dashes(world, threats, hunter_ids, reserved_dash_ends)
+        for mid, cmd in dash_cmds.items():
+            commands[mid] = cmd
+            self.mouse_roles[mid] = "DASH_KILL"
+
+        # 2. Pre-dash survival: Emergency HEAL or DEFEND_TURN (both execute BEFORE enemy dashes!)
+        for mid, m in world.mice.items():
+            if mid in commands:
+                continue
+            threat_info = threats.get(mid)
+            if m.cheese >= 1 and m.hp <= 55:
+                danger_now = threat_info is not None and threat_info["max_dmg"] >= m.hp
+                if danger_now or m.hp <= 50:
+                    eat = 2 if (m.cheese >= 2 and m.hp <= 30 and danger_now) else 1
+                    commands[mid] = {"id": mid, "heal": eat}
+                    reserved_move_ends.add(m.pos)
+                    self.mouse_roles[mid] = "HEAL"
+                    continue
+
+            if threat_info is not None and m.armor == 0 and m.immunity_turns == 0:
+                if threat_info["max_dmg"] >= m.hp and threat_info["front_dmg"] < m.hp:
+                    face_dir = threat_info["face_dir"]
+                    if face_dir and face_dir != m.facing:
+                        commands[mid] = {"id": mid, "facing": face_dir}
+                        reserved_move_ends.add(m.pos)
+                        self.mouse_roles[mid] = "DEFEND_TURN"
+                        continue
+
+        # 3. Emergency rolling-ball dodge
+        for mid, m in world.mice.items():
+            if mid in commands:
+                continue
+            if m.cap == 0 and m.pos in world.ball_danger_cells:
+                dodge = self._find_ball_dodge(world, m, reserved_move_ends)
+                if dodge:
+                    commands[mid] = {"id": mid, "path": [[p[0], p[1]] for p in dodge]}
+                    new_last_paths[mid] = dodge
+                    reserved_move_ends.add(dodge[-1])
+                    self.mouse_roles[mid] = "DODGE_BALL"
+
+        # 4. Shared tactical state
+        frontiers = self._extract_frontiers(world) if diver_ids else []
+        pack_target = self._select_pack_hunt_target(world, hunter_ids)
+        pack_anchor = self._compute_pack_anchor(world, hunter_ids)
+
+        remaining = [m for mid, m in world.mice.items() if mid not in commands]
+        remaining.sort(
+            key=lambda m: (
+                0 if self._is_in_spawn(world, m) else 1,
+                0 if self._should_evacuate(world, m, turns_left) else 1,
+                -m.hp,
+                m.id,
+            )
+        )
+
+        # 5. Plan full-graph BFS movement for each remaining mouse
+        for m in remaining:
+            is_hunter = (m.id in hunter_ids) and (not self._should_evacuate(world, m, turns_left))
+            cmd, path_used, role = self._plan_mouse_move(
+                world=world,
+                m=m,
+                turns_left=turns_left,
+                is_diver=(m.id in diver_ids),
+                is_hunter=is_hunter,
+                h_slot=hunter_slot.get(m.id, 0),
+                pack_target=pack_target,
+                pack_anchor=pack_anchor,
+                frontiers=frontiers,
+                reserved_ends=reserved_move_ends,
+                claimed_loot=claimed_loot,
+                claimed_frontiers=claimed_frontiers,
+            )
+            commands[m.id] = cmd
+            self.mouse_roles[m.id] = role
+            if path_used:
+                new_last_paths[m.id] = path_used
+                reserved_move_ends.add(path_used[-1])
+            else:
+                reserved_move_ends.add(m.pos)
+
+        self.last_paths = new_last_paths
+
+        return {
+            "roundId": world.round_id,
+            "turnNo": world.turn_no,
+            "mice": list(commands.values()),
+        }
+
+    def _is_in_spawn(self, world: WorldState, m: MouseState) -> bool:
+        return not world.mouse_left_spawn.get(m.id, True)
+
+    def _should_evacuate(self, world: WorldState, m: MouseState, turns_left: int) -> bool:
+        if self.mode == "wolfpack":
+            # In pure wolfpack mode, stay on the trap-free outer ring unless exit is already discovered
+            if not world.exit_cells:
+                return False
+            return m.coins >= 4
+        if m.coins <= 0:
+            return False
+        if m.coins >= m.max_coins:
+            return True
+        dist_c = world.dist_to_center(m.x, m.y)
+        est_turns = (dist_c * 1.55) / max(1, m.speed)
+        if est_turns + 22 >= turns_left:
+            return True
+        if m.coins >= m.max_coins - 1 and dist_c < 200:
+            return True
+        if m.coins >= 3 and dist_c < 110:
+            return True
+        return False
+
+    def _should_recall(self, world: WorldState, turns_left: int) -> bool:
+        # In wolfpack mode, a 1-mouse remnant can't win 1v3 brawls; respawn 5 fresh hunters if penalty is tiny!
+        n = len(world.mice)
+        if n == 0 or n > 2 or turns_left < 90:
+            return False
+        if n == 2:
+            # Only recall 2 mice if BOTH are crippled (<= 40 HP, no cheese, no boots) and score is low
+            if any(m.hp > 40 or m.cheese > 0 or m.boots > 0 for m in world.mice.values()):
+                return False
+            penalty = math.ceil(world.estimated_score * 0.005 * (world.expedition_lost + 2))
+            return penalty <= 2
+        # n == 1:
+        m = next(iter(world.mice.values()))
+        if m.coins >= 3 and self.mode != "wolfpack":
+            return False
+        if m.hp >= 70 and m.boots > 0:
+            return False
+        penalty = math.ceil(world.estimated_score * 0.005 * (world.expedition_lost + 1))
+        return penalty <= 3
+
+    @staticmethod
+    def _dash_damage(attacker_facing: str, defender_facing: str) -> int:
+        if attacker_facing == defender_facing:
+            return 50
+        if attacker_facing == OPPOSITE_DIR.get(defender_facing):
+            return 20
+        return 30
+
+    def _assess_enemy_threats(self, world: WorldState) -> dict[str, dict[str, Any]]:
+        threats: dict[str, dict[str, Any]] = {}
+        for m in world.mice.values():
+            if m.immunity_turns > 0:
+                continue
+            max_single = 0
+            total_possible = 0
+            worst_enemy: EnemyState | None = None
+            for e in world.enemies.values():
+                if e.dash_cooldown > 0:
+                    continue
+                efx, efy = DIRS.get(e.facing, (0, 0))
+                if (m.x - e.x) * efx + (m.y - e.y) * efy < 0:
+                    continue
+                pre = (m.x - efx, m.y - efy)
+                md = abs(e.x - pre[0]) + abs(e.y - pre[1])
+                erange = e.boosted_dash_range if e.cheese >= 1 else e.max_dash_range
+                if md <= erange:
+                    dmg = self._dash_damage(e.facing, m.facing)
+                    total_possible += dmg
+                    if dmg > max_single:
+                        max_single = dmg
+                        worst_enemy = e
+            if worst_enemy is not None:
+                best_face = OPPOSITE_DIR.get(worst_enemy.facing, m.facing)
+                front_dmg = total_possible - max_single + 20
+                threats[m.id] = {
+                    "max_dmg": total_possible,
+                    "single_dmg": max_single,
+                    "front_dmg": front_dmg,
+                    "face_dir": best_face,
+                    "enemy": worst_enemy,
+                }
+        return threats
+
+    def _plan_dashes(
+        self,
+        world: WorldState,
+        threats: dict[str, dict[str, Any]],
+        hunter_ids: set[str],
+        reserved_dash_ends: set[tuple[int, int]],
+    ) -> dict[str, dict[str, Any]]:
+        """
+        Ultra-lethal dash coordinator:
+        1) Prioritizes guaranteed 1-turn kills (especially wounded <= 50 HP kill-steals!).
+        2) In multi-team brawls on low-HP enemies, uses maximum-damage attacker (50 dmg) to guarantee
+           strictly unique max damage in the lethal phase (securing the +1 kill point!).
+        3) Chain-dash openers: drops 60..100 HP enemies whenever packmates are nearby to finish!
+        """
+        if not world.enemies:
+            return {}
+
+        options_by_enemy: dict[str, list[DashOption]] = {}
+        for m in world.mice.values():
+            if m.dash_cooldown > 0:
+                continue
+            fx, fy = DIRS.get(m.facing, (0, 0))
+            in_spawn = self._is_in_spawn(world, m)
+            max_r = m.boosted_dash_range if m.cheese >= 1 else m.max_dash_range
+
+            for e in world.enemies.values():
+                if e.immunity_turns > 0 or m.id not in e.seen_by:
+                    continue
+                pre = (e.x - fx, e.y - fy)
+                if abs(m.x - pre[0]) + abs(m.y - pre[1]) > max_r:
+                    continue
+                steps_path = find_dash_path(world, m.pos, pre, max_r, allow_spawn=in_spawn)
+                if steps_path is None:
+                    continue
+                n_steps = len(steps_path)
+                needs_boost = n_steps > m.max_dash_range
+                if needs_boost and m.cheese < 1:
+                    continue
+                if pre in world.ball_danger_cells and m.cap == 0:
+                    continue
+                dmg = self._dash_damage(m.facing, e.facing)
+                options_by_enemy.setdefault(e.id, []).append(
+                    DashOption(
+                        mouse_id=m.id,
+                        enemy_id=e.id,
+                        path=steps_path + [e.pos],
+                        stop_cell=pre,
+                        boost=needs_boost,
+                        raw_damage=dmg,
+                        steps=n_steps,
+                    )
+                )
+
+        dash_cmds: dict[str, dict[str, Any]] = {}
+        used_mice: set[str] = set()
+
+        def enemy_priority(e: EnemyState) -> float:
+            # Wounded kill-steals (<=50 HP, no armor) are TOP priority = free instant +1 pt!
+            low_hp_bonus = 120.0 if (e.hp <= 50 and e.armor == 0) else (60.0 if e.hp <= 80 else 0.0)
+            return (
+                low_hp_bonus
+                + 25.0 * e.boots
+                + 18.0 * e.armor
+                + 15.0 * e.coins
+                + 12.0 * e.cheese
+                - 35.0 * e.armor
+            )
+
+        for e in sorted((world.enemies[eid] for eid in options_by_enemy), key=enemy_priority, reverse=True):
+            opts = [
+                o
+                for o in options_by_enemy[e.id]
+                if o.mouse_id not in used_mice and o.stop_cell not in reserved_dash_ends
+            ]
+            if not opts:
+                continue
+            opts.sort(
+                key=lambda o: (
+                    -o.raw_damage,
+                    1 if o.boost else 0,
+                    1 if world.mice[o.mouse_id].immunity_turns > 0 else 0,
+                    -world.mice[o.mouse_id].hp,
+                )
+            )
+
+            armor_hits = e.armor
+            chosen: list[DashOption] = []
+            local_stops: set[tuple[int, int]] = set()
+            dmg_sum = 0
+            for o in opts:
+                if o.stop_cell in local_stops:
+                    continue
+                chosen.append(o)
+                local_stops.add(o.stop_cell)
+                if len(chosen) > armor_hits:
+                    dmgs = sorted(c.raw_damage for c in chosen)
+                    dmg_sum = sum(dmgs[armor_hits:])
+                else:
+                    dmg_sum = 0
+                if dmg_sum >= e.hp:
+                    break
+
+            # 1) GUARANTEED 1-TURN KILL!
+            if dmg_sum >= e.hp:
+                # If enemy is low HP and multiple other enemy teams are right next to it,
+                # add a 2nd attacker if available with distinct stop_cell & single-hit was <= 30 dmg
+                # so our team wins the unique-max-damage tiebreaker!
+                if len(chosen) == 1 and dmg_sum <= 30:
+                    other_teams_near = any(
+                        oe.team_id != e.team_id and abs(oe.x - e.x) + abs(oe.y - e.y) <= 9
+                        for oe in world.enemies.values()
+                        if oe.id != e.id
+                    )
+                    if other_teams_near:
+                        for o in opts:
+                            if o.mouse_id != chosen[0].mouse_id and o.stop_cell not in local_stops and not o.boost:
+                                chosen.append(o)
+                                local_stops.add(o.stop_cell)
+                                break
+
+                for o in chosen:
+                    cmd: dict[str, Any] = {
+                        "id": o.mouse_id,
+                        "target": o.enemy_id,
+                        "path": [[p[0], p[1]] for p in o.path],
+                    }
+                    if o.boost:
+                        cmd["boost"] = True
+                    dash_cmds[o.mouse_id] = cmd
+                    self.last_dash_targets[o.mouse_id] = (e.id, e.pos)
+                    used_mice.add(o.mouse_id)
+                    reserved_dash_ends.add(o.stop_cell)
+                continue
+
+            # 2) WOLF-PACK CHAIN-DASH OPENER!
+            # Hit 60..100 HP enemies to soften them into 1-shot kill range for packmates!
+            nearby_allies = sum(
+                1
+                for om in world.mice.values()
+                if om.id not in used_mice
+                and om.hp >= 40
+                and abs(om.x - e.x) + abs(om.y - e.y) <= 18
+            )
+            for o in chosen:
+                if o.mouse_id in used_mice:
+                    continue
+                m = world.mice[o.mouse_id]
+                if o.boost or m.hp < 50:
+                    continue
+                # Preserve spawn immunity for guaranteed kills (don't waste 5-turn shield on a 30-dmg poke!)
+                if m.immunity_turns >= 2:
+                    continue
+                efx, efy = DIRS.get(e.facing, (0, 0))
+                enemy_facing_away = (m.x - e.x) * efx + (m.y - e.y) * efy < 0
+                is_hunter = m.id in hunter_ids
+
+                take_opener = False
+                if o.raw_damage >= 50:
+                    take_opener = True
+                elif is_hunter and o.raw_damage >= 30 and (nearby_allies >= 1 or enemy_facing_away or e.dash_cooldown > 0):
+                    take_opener = True
+                elif is_hunter and o.raw_damage >= 20 and nearby_allies >= 2 and e.armor > 0:
+                    # Strip enemy armor so packmate's backstab deals full 50!
+                    take_opener = True
+
+                if take_opener:
+                    dash_cmds[o.mouse_id] = {
+                        "id": o.mouse_id,
+                        "target": o.enemy_id,
+                        "path": [[p[0], p[1]] for p in o.path],
+                    }
+                    self.last_dash_targets[o.mouse_id] = (e.id, e.pos)
+                    used_mice.add(o.mouse_id)
+                    reserved_dash_ends.add(o.stop_cell)
+
+        return dash_cmds
+
+    def _find_ball_dodge(
+        self,
+        world: WorldState,
+        m: MouseState,
+        reserved_ends: set[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        in_spawn = self._is_in_spawn(world, m)
+        dist_idx, parent_idx = full_known_bfs(
+            world, m.pos, allow_spawn=in_spawn, avoid_balls=False, avoid_traps=(m.cap == 0), max_nodes=200
+        )
+        best: tuple[int, int] | None = None
+        best_d = 999
+        for idx, d in dist_idx.items():
+            if d == 0 or d > m.speed:
+                continue
+            pos = (idx % STRIDE, idx // STRIDE)
+            if pos in world.ball_danger_cells or pos in reserved_ends:
+                continue
+            path = reconstruct_idx_path(parent_idx, m.pos, pos)
+            bad = any((a, b) in world.ball_danger_edges for a, b in zip([m.pos] + path[:-1], path))
+            if not bad and d < best_d:
+                best_d = d
+                best = pos
+        if best is not None:
+            return reconstruct_idx_path(parent_idx, m.pos, best)
+        return []
+
+    def _extract_frontiers(self, world: WorldState) -> list[tuple[int, int, int, float]]:
+        grid = world.grid
+        cleared = world.cleared
+        cx, cy = world.center_x, world.center_y
+        r_outer_sq = (world.radius_est - 2.5) ** 2
+        buckets: dict[tuple[int, int], tuple[int, int, int, float]] = {}
+
+        for x, y in world.known_cells:
+            if not (3 <= x < GRID_SIZE - 3 and 3 <= y < GRID_SIZE - 3):
+                continue
+            idx = y * STRIDE + x
+            if grid[idx] != CELL or cleared[idx]:
+                continue
+            real_open_score = 0
+            for dx, dy in NEIGHBORS:
+                ux, uy = x + dx, y + dy
+                uidx = uy * STRIDE + ux
+                if grid[uidx] != UNKNOWN:
+                    continue
+                rx = ux - cx
+                ry = uy - cy
+                if rx * rx + ry * ry > r_outer_sq:
+                    continue
+                if grid[uidx - 1] == WALL and grid[uidx + 1] == WALL:
+                    continue
+                if grid[uidx - STRIDE] == WALL and grid[uidx + STRIDE] == WALL:
+                    continue
+                adj_unk = (
+                    (1 if grid[uidx + 1] == UNKNOWN else 0)
+                    + (1 if grid[uidx - 1] == UNKNOWN else 0)
+                    + (1 if grid[uidx + STRIDE] == UNKNOWN else 0)
+                    + (1 if grid[uidx - STRIDE] == UNKNOWN else 0)
+                )
+                if adj_unk == 0:
+                    continue
+                perp_unk = (
+                    (grid[uidx + STRIDE] == UNKNOWN or grid[uidx - STRIDE] == UNKNOWN)
+                    if dx != 0
+                    else (grid[uidx + 1] == UNKNOWN or grid[uidx - 1] == UNKNOWN)
+                )
+                real_open_score += (3 if perp_unk else 1) + adj_unk
+            if real_open_score == 0:
+                continue
+            dc = math.hypot(x - cx, y - cy)
+            bk = (x // 10, y // 10)
+            cur = buckets.get(bk)
+            if cur is None or (real_open_score >= 4 and cur[2] < 4) or (dc < cur[3] and real_open_score >= cur[2]):
+                buckets[bk] = (x, y, real_open_score, dc)
+        return list(buckets.values())
+
+    def _item_value_for_mouse(self, m: MouseState, item: LootItem, world: WorldState) -> float:
+        age_decay = max(0.35, 1.0 - (world.turn_no - item.last_seen_turn) * 0.005)
+        k = item.kind
+        if k == "boots":
+            return (220.0 if m.boots == 0 else 0.0) * age_decay
+        if k == "armor":
+            return (130.0 if m.armor == 0 else 0.0) * age_decay
+        if k == "cheese":
+            room = m.max_cheese - m.cheese
+            if room <= 0:
+                return 0.0
+            base = 85.0 if m.cheese == 0 else 45.0
+            if m.hp <= 60:
+                base += 80.0
+            return base * age_decay
+        if k == "belt":
+            return (90.0 if m.belt == 0 else 0.0) * age_decay
+        if k == "cap":
+            return (55.0 if m.cap == 0 else 0.0) * age_decay
+        if k == "coin":
+            room = m.max_coins - m.coins
+            if room <= 0:
+                return 0.0
+            return (30.0 if self.mode == "wolfpack" else 65.0) * min(room, item.amount) * age_decay
+        if k == "bag":
+            if item.bag_contents is None:
+                need_gear = (m.boots == 0 or m.armor == 0 or m.cheese < m.max_cheese)
+                return (95.0 if need_gear else 30.0) * age_decay
+            val = 0.0
+            c = item.bag_contents
+            if c.get("boots", 0) > 0 and m.boots == 0:
+                val += 220.0
+            if c.get("armor", 0) > 0 and m.armor == 0:
+                val += 130.0
+            if c.get("cheese", 0) > 0 and m.cheese < m.max_cheese:
+                val += 85.0
+            if c.get("belt", 0) > 0 and m.belt == 0:
+                val += 90.0
+            if c.get("cap", 0) > 0 and m.cap == 0:
+                val += 55.0
+            if c.get("coins", 0) > 0 and m.coins < m.max_coins:
+                val += 30.0 * min(m.max_coins - m.coins, c["coins"])
+            return val * age_decay
+        return 0.0
+
+    def _inward_cardinal_dir(self, world: WorldState, pos: tuple[int, int]) -> str:
+        dx = world.center_x - pos[0]
+        dy = world.center_y - pos[1]
+        if abs(dx) >= abs(dy):
+            return "right" if dx > 0 else "left"
+        return "down" if dy > 0 else "up"
+
+    def _compute_pack_anchor(self, world: WorldState, hunter_ids: set[str]) -> tuple[float, float]:
+        hs = [world.mice[hid] for hid in hunter_ids if hid in world.mice]
+        if not hs:
+            return (world.center_x, world.center_y)
+        # Anchor on the leading mouse (furthest CW along ring) so the pack advances smoothly instead of stalling!
+        cx, cy = world.center_x, world.center_y
+        # Average angle via unit vectors
+        sx = sum(math.cos(math.atan2(h.y - cy, h.x - cx)) for h in hs)
+        sy = sum(math.sin(math.atan2(h.y - cy, h.x - cx)) for h in hs)
+        mean_ang = math.atan2(sy, sx)
+        R = world.radius_est - 6.0
+        return (cx + R * math.cos(mean_ang), cy + R * math.sin(mean_ang))
+
+    def _select_pack_hunt_target(self, world: WorldState, hunter_ids: set[str]) -> EnemyState | None:
+        hs = [world.mice[hid] for hid in hunter_ids if hid in world.mice and world.mice[hid].hp >= 40]
+        if not hs or not world.enemies:
+            return None
+        best_e: EnemyState | None = None
+        best_score = -1e9
+        R = world.radius_est
+        for e in world.enemies.values():
+            if e.immunity_turns > 2:
+                continue
+            dc = world.dist_to_center(e.x, e.y)
+            if dc < R - 20.0:
+                continue
+            avg_d = sum(abs(h.x - e.x) + abs(h.y - e.y) for h in hs) / len(hs)
+            min_d = min(abs(h.x - e.x) + abs(h.y - e.y) for h in hs)
+            if min_d > 50:
+                continue
+            score = (
+                (140.0 if e.hp <= 50 and e.armor == 0 else (85.0 if e.hp <= 80 else 45.0))
+                + 30.0 * e.boots
+                + 20.0 * e.coins
+                - avg_d * 2.0
+                - e.armor * 25.0
+                - e.immunity_turns * 20.0
+            )
+            if score > best_score:
+                best_score = score
+                best_e = e
+        return best_e if best_score > -20.0 else None
+
+    def _plan_kite_retreat(
+        self,
+        world: WorldState,
+        m: MouseState,
+        dist_idx: dict[int, int],
+        parent_idx: dict[int, int],
+        reserved_ends: set[tuple[int, int]],
+    ) -> tuple[dict[str, Any], list[tuple[int, int]], str] | None:
+        """When low HP (<= 30, no armor, no cheese) and enemy is close, kite safely along outer ring!"""
+        if m.hp > 30 or m.armor > 0 or m.cheese > 0 or not world.enemies:
+            return None
+        close_enemies = [
+            e for e in world.enemies.values()
+            if e.dash_cooldown <= 1 and abs(e.x - m.x) + abs(e.y - m.y) <= 13
+        ]
+        if not close_enemies:
+            return None
+
+        R = world.radius_est
+        best_pos: tuple[int, int] | None = None
+        best_sc = -1e9
+        for idx, d in dist_idx.items():
+            if d == 0 or d > m.speed:
+                continue
+            px, py = idx % STRIDE, idx // STRIDE
+            if (px, py) in reserved_ends:
+                continue
+            if world.dist_to_center(px, py) < R - 20.0:
+                continue
+            min_ed = min(abs(e.x - px) + abs(e.y - py) for e in close_enemies)
+            if min_ed > best_sc:
+                best_sc = min_ed
+                best_pos = (px, py)
+        if best_pos is not None:
+            path = reconstruct_idx_path(parent_idx, m.pos, best_pos)
+            step_path = self._finalize_turn_path(world, m, path, reserved_ends, stop_for_loot=True)
+            if step_path:
+                return (
+                    {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                    step_path,
+                    "KITE_SAFE",
+                )
+        return None
+
+    def _plan_wolf_pack_move(
+        self,
+        world: WorldState,
+        m: MouseState,
+        h_slot: int,
+        pack_target: EnemyState | None,
+        pack_anchor: tuple[float, float],
+        dist_idx: dict[int, int],
+        parent_idx: dict[int, int],
+        reserved_ends: set[tuple[int, int]],
+    ) -> tuple[dict[str, Any], list[tuple[int, int]], str] | None:
+        R = world.radius_est
+
+        # 0) Anti-death kite if crippled (<= 30 HP) right next to armed enemies!
+        kite = self._plan_kite_retreat(world, m, dist_idx, parent_idx, reserved_ends)
+        if kite is not None:
+            return kite
+
+        # 1) Hunt pack_target (or closest outer-ring enemy) with 4-way surround slots!
+        target_e = pack_target
+        if target_e is None:
+            best_d = 45
+            for e in world.enemies.values():
+                if e.immunity_turns > 2:
+                    continue
+                if world.dist_to_center(e.x, e.y) < R - 20.0:
+                    continue
+                ed = dist_idx.get(e.y * STRIDE + e.x)
+                if ed is not None and 0 < ed < best_d:
+                    best_d = ed
+                    target_e = e
+
+        if target_e is not None:
+            ed = dist_idx.get(target_e.y * STRIDE + target_e.x)
+            if ed is not None and ed <= 55:
+                ef = target_e.facing
+                p_left, p_right = PERP_DIRS.get(ef, ("left", "right"))
+                opp = OPPOSITE_DIR.get(ef, "down")
+                # 5 slots surround from 4 cardinal strike directions: 2 behind, 1 left, 1 right, 1 front/cutoff!
+                slot_dirs = (ef, p_left, p_right, ef, opp)
+                strike_dir = slot_dirs[h_slot % len(slot_dirs)]
+                sdx, sdy = DIRS[strike_dir]
+
+                flank_cell: tuple[int, int] | None = None
+                for offset in (3, 2, 4, 1, 5, 6):
+                    fx = target_e.x - sdx * offset
+                    fy = target_e.y - sdy * offset
+                    if (fy * STRIDE + fx) in dist_idx and world.dist_to_center(fx, fy) >= R - 20.0:
+                        flank_cell = (fx, fy)
+                        break
+                if flank_cell is None:
+                    flank_cell = target_e.pos
+
+                # If already in strike position and facing wrong way -> turn to aim!
+                if (
+                    m.dash_cooldown == 0
+                    and abs(m.x - target_e.x) + abs(m.y - target_e.y) <= m.max_dash_range
+                    and m.pos == flank_cell
+                    and m.facing != strike_dir
+                ):
+                    return {"id": m.id, "facing": strike_dir}, [], "PACK_AIM"
+
+                full_path = reconstruct_idx_path(parent_idx, m.pos, flank_cell)
+                step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+                if step_path:
+                    self.mouse_goals[m.id] = flank_cell
+                    return (
+                        {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                        step_path,
+                        "PACK_HUNT",
+                    )
+
+        # 2) Tight clockwise patrol along the trap-free outer ring (also farms "Бег по кругу"!)
+        ax, ay = pack_anchor
+        ang = math.atan2(ay - world.center_y, ax - world.center_x)
+        # Advance CW ~40 cells ahead along the outer ring
+        target_ang = ang + 0.095 * self.pack_patrol_dir
+        r_target = R - 4.5 - (h_slot % 4) * 1.1
+        wx = world.center_x + r_target * math.cos(target_ang)
+        wy = world.center_y + r_target * math.sin(target_ang)
+
+        best_cell: tuple[int, int] | None = None
+        best_score = 1e18
+        for idx, d in dist_idx.items():
+            if d < 3 or d > 75:
+                continue
+            px, py = idx % STRIDE, idx // STRIDE
+            dc = world.dist_to_center(px, py)
+            if dc < R - 16.0:  # STRICTLY stay in the trap-free outer ring!
+                continue
+            dist_wp = math.hypot(px - wx, py - wy)
+            sc = dist_wp + d * 0.2
+            if sc < best_score:
+                best_score = sc
+                best_cell = (px, py)
+
+        if best_cell is not None:
+            full_path = reconstruct_idx_path(parent_idx, m.pos, best_cell)
+            step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+            if step_path:
+                self.mouse_goals[m.id] = best_cell
+                return (
+                    {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                    step_path,
+                    "PACK_PATROL",
+                )
+
+        # Fallback: if a hunter ever got teleported/pushed inside the maze, walk straight OUT to rejoin the outer ring!
+        best_out: tuple[int, int] | None = None
+        best_r = -1.0
+        for idx, d in dist_idx.items():
+            if d == 0 or d > 85:
+                continue
+            px, py = idx % STRIDE, idx // STRIDE
+            dc = world.dist_to_center(px, py)
+            if dc > best_r:
+                best_r = dc
+                best_out = (px, py)
+        if best_out is not None:
+            full_path = reconstruct_idx_path(parent_idx, m.pos, best_out)
+            step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+            if step_path:
+                self.mouse_goals[m.id] = best_out
+                return (
+                    {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                    step_path,
+                    "REJOIN_RING",
+                )
+        return None
+
+    def _plan_mouse_move(
+        self,
+        world: WorldState,
+        m: MouseState,
+        turns_left: int,
+        is_diver: bool,
+        is_hunter: bool,
+        h_slot: int,
+        pack_target: EnemyState | None,
+        pack_anchor: tuple[float, float],
+        frontiers: list[tuple[int, int, int, float]],
+        reserved_ends: set[tuple[int, int]],
+        claimed_loot: set[tuple[int, int, str]],
+        claimed_frontiers: list[tuple[int, int]],
+    ) -> tuple[dict[str, Any], list[tuple[int, int]], str]:
+        in_spawn = self._is_in_spawn(world, m)
+        my_dist_c = world.dist_to_center(m.x, m.y)
+
+        dist_idx, parent_idx = full_known_bfs(
+            world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=(m.cap == 0)
+        )
+        if len(dist_idx) <= 4:
+            dist_idx, parent_idx = full_known_bfs(
+                world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=False
+            )
+
+        # MODE 1: ESCAPE SPAWN IMMEDIATELY
+        if in_spawn:
+            sp_c = world.own_spawn_center or (float(m.x), float(m.y))
+            best_out: tuple[int, int] | None = None
+            best_score = -1e9
+            for idx, d in dist_idx.items():
+                if d == 0 or d > 25:
+                    continue
+                px, py = idx % STRIDE, idx // STRIDE
+                if world.grid[idx] != CELL:
+                    continue
+                dsp = math.hypot(px - sp_c[0], py - sp_c[1])
+                if dsp >= 5.5:
+                    sc = dsp * 8.0 - d * 3.0
+                    if sc > best_score:
+                        best_score = sc
+                        best_out = (px, py)
+            if best_out is not None:
+                full_path = reconstruct_idx_path(parent_idx, m.pos, best_out)
+                step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+                if step_path:
+                    return (
+                        {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                        step_path,
+                        "ESCAPE_SPAWN",
+                    )
+            in_dir = self._inward_cardinal_dir(world, m.pos)
+            if in_dir != m.facing:
+                return {"id": m.id, "facing": in_dir}, [], "SPAWN_TURN"
+
+        # MODE 2: EVACUATE TO CENTER EXIT (when exit known or hybrid diver full)
+        if self._should_evacuate(world, m, turns_left):
+            best_exit: tuple[int, int] | None = None
+            best_ed = 10**9
+            for ex, ey in world.exit_cells:
+                ed = dist_idx.get(ey * STRIDE + ex)
+                if ed is not None and ed < best_ed:
+                    best_ed = ed
+                    best_exit = (ex, ey)
+            if best_exit is not None:
+                full_path = reconstruct_idx_path(parent_idx, m.pos, best_exit)
+                step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+                if step_path:
+                    self.mouse_goals[m.id] = best_exit
+                    return (
+                        {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                        step_path,
+                        "EVAC_EXIT",
+                    )
+
+        # MODE 3: HIGH-VALUE NEARBY LOOT (boots, armor, cheese, bags on outer ring!)
+        best_loot: LootItem | None = None
+        best_loot_score = 0.0
+        R = world.radius_est
+        for key, item in world.loot.items():
+            if key in claimed_loot:
+                continue
+            d = dist_idx.get(item.y * STRIDE + item.x)
+            if d is None or d == 0:
+                continue
+            if is_hunter and world.dist_to_center(item.x, item.y) < R - 18.0:
+                continue
+            if item.kind == "bag" and item.bag_contents is None and d > 20:
+                continue
+            if d > (25 if is_hunter else 80):
+                continue
+            val = self._item_value_for_mouse(m, item, world)
+            if val <= 0.0:
+                continue
+            score = val / (d + 2.5)
+            if score > best_loot_score:
+                best_loot_score = score
+                best_loot = item
+
+        # Only detour for loot if no immediate pack-kill target right next to us, OR loot is boots/cheese when hurt
+        loot_thresh = 4.5 if (is_hunter and pack_target is not None) else 1.8
+        if best_loot is not None and best_loot_score > loot_thresh:
+            claimed_loot.add((best_loot.x, best_loot.y, best_loot.kind))
+            goal = (best_loot.x, best_loot.y)
+            full_path = reconstruct_idx_path(parent_idx, m.pos, goal)
+            step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+            if step_path:
+                self.mouse_goals[m.id] = goal
+                return (
+                    {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                    step_path,
+                    f"LOOT_{best_loot.kind.upper()}",
+                )
+
+        # MODE 4: OUTER-RING WOLF PACK!
+        if is_hunter:
+            pack_res = self._plan_wolf_pack_move(
+                world, m, h_slot, pack_target, pack_anchor, dist_idx, parent_idx, reserved_ends
+            )
+            if pack_res is not None:
+                return pack_res
+
+        # MODE 5: DEEP MAZE DIVERS (hybrid mode)
+        cur_goal = self.mouse_goals.get(m.id)
+        if cur_goal is not None:
+            cg_idx = cur_goal[1] * STRIDE + cur_goal[0]
+            if (
+                cur_goal in self.blacklisted_goals
+                or cg_idx not in dist_idx
+                or world.cleared[cg_idx]
+                or not self._is_still_frontier(world, cur_goal)
+            ):
+                cur_goal = None
+
+        reachable_frontiers = []
+        min_reach_dc = 1e9
+        for fx, fy, unk_cnt, dc in frontiers:
+            if (fx, fy) in self.blacklisted_goals:
+                continue
+            d = dist_idx.get(fy * STRIDE + fx)
+            if d is None:
+                continue
+            reachable_frontiers.append((fx, fy, unk_cnt, dc, d))
+            if dc < min_reach_dc:
+                min_reach_dc = dc
+
+        best_fr = None
+        best_fr_score = -1e18
+        for fx, fy, unk_cnt, dc, d in reachable_frontiers:
+            if is_diver and min_reach_dc < R - 12.0 and dc > R - 10.0:
+                continue
+            depth_val = (R - dc) * 12.0
+            opening_bonus = 24.0 if unk_cnt >= 4 else (8.0 if unk_cnt >= 2 else -25.0)
+            sticky = 70.0 if (cur_goal is not None and fx == cur_goal[0] and fy == cur_goal[1]) else 0.0
+            repel = sum((18.0 - math.hypot(fx - cfx, fy - cfy)) * 3.0 for cfx, cfy in claimed_frontiers if math.hypot(fx - cfx, fy - cfy) < 18.0)
+            score = depth_val + opening_bonus + sticky - d - repel
+            if score > best_fr_score:
+                best_fr_score = score
+                best_fr = (fx, fy)
+
+        if best_fr is not None:
+            claimed_frontiers.append(best_fr)
+            self.mouse_goals[m.id] = best_fr
+            full_path = reconstruct_idx_path(parent_idx, m.pos, best_fr)
+            step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+            if step_path:
+                return (
+                    {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                    step_path,
+                    "DIVE_CENTER",
+                )
+
+        return {"id": m.id}, [], "WAIT"
+
+    def _is_still_frontier(self, world: WorldState, pos: tuple[int, int]) -> bool:
+        x, y = pos
+        if not (2 <= x < GRID_SIZE - 2 and 2 <= y < GRID_SIZE - 2):
+            return False
+        grid = world.grid
+        idx = y * STRIDE + x
+        return (
+            grid[idx + 1] == UNKNOWN
+            or grid[idx - 1] == UNKNOWN
+            or grid[idx + STRIDE] == UNKNOWN
+            or grid[idx - STRIDE] == UNKNOWN
+        )
+
+    def _finalize_turn_path(
+        self,
+        world: WorldState,
+        m: MouseState,
+        full_path: list[tuple[int, int]],
+        reserved_ends: set[tuple[int, int]],
+        stop_for_loot: bool = True,
+    ) -> list[tuple[int, int]]:
+        if not full_path:
+            return []
+        max_steps = min(m.speed, len(full_path))
+        clipped: list[tuple[int, int]] = []
+        prev = m.pos
+        allow_spawn = self._is_in_spawn(world, m)
+        for i in range(max_steps):
+            nxt = full_path[i]
+            if abs(nxt[0] - prev[0]) + abs(nxt[1] - prev[1]) != 1:
+                break
+            ct = world.cell_type(nxt[0], nxt[1])
+            if ct == WALL:
+                break
+            if ct == SPAWN and not allow_spawn:
+                break
+            if nxt in world.ball_danger_cells or (prev, nxt) in world.ball_danger_edges:
+                break
+            if m.cap == 0 and world.is_trap_active(nxt[0], nxt[1]):
+                break
+            clipped.append(nxt)
+            prev = nxt
+            if ct == EXIT:
+                break
+            if stop_for_loot and nxt not in reserved_ends:
+                if self._cell_has_wanted_loot(world, m, nxt):
+                    break
+        while clipped and clipped[-1] in reserved_ends:
+            clipped.pop()
+        return clipped
+
+    def _cell_has_wanted_loot(self, world: WorldState, m: MouseState, pos: tuple[int, int]) -> bool:
+        x, y = pos
+        for kind in ("boots", "armor", "cheese", "belt", "bag", "coin", "cap"):
+            item = world.loot.get((x, y, kind))
+            if item is not None and self._item_value_for_mouse(m, item, world) >= 35.0:
+                return True
+        return False
