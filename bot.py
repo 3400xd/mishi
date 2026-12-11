@@ -239,6 +239,8 @@ def main() -> None:
                     "event": "turn", "turnNo": tno, "turnsLeftEstimate": turns_left,
                     "scoreEstimate": world.estimated_score, "exitCells": sorted(world.exit_cells),
                     "scoutId": brain.scout_id, "courierIds": sorted(brain.courier_ids),
+                    "escortId": brain.escort.guard.id if brain.escort else None,
+                    "escortedCourierId": brain.escort.courier.id if brain.escort else None,
                     "roles": {mid: brain.mouse_roles.get(mid) for mid in world.mice},
                     "ownMice": arena.get("mice", []), "moves": arena.get("moves", []),
                     "trapEvents": arena.get("trapEvents", []), "command": payload,

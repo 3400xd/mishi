@@ -4,6 +4,7 @@ import math
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
+from escort import Escort, choose_escort
 
 from config import (
     CELL,
@@ -66,6 +67,8 @@ class SquadBrain:
         self.blacklisted_goals: dict[tuple[int, int], int] = {}
         self.courier_ids: set[str] = set()
         self.scout_id: str | None = None
+        self.escort: Escort | None = None
+        self.delivery_routes: dict[str, list[tuple[int, int]]] = {}
         self.round_id: str = ""
 
     def reset(self, round_id: str) -> None:
@@ -78,6 +81,8 @@ class SquadBrain:
         self.blacklisted_goals.clear()
         self.courier_ids.clear()
         self.scout_id = None
+        self.escort = None
+        self.delivery_routes.clear()
 
     def process_feedback(self, world: WorldState) -> None:
         if self.last_dash_targets:
@@ -136,6 +141,8 @@ class SquadBrain:
 
         self.process_feedback(world)
 
+        previous_guard = self.escort.guard.id if self.escort else None
+        self.escort = None
         if not world.mice:
             return {"roundId": world.round_id, "turnNo": world.turn_no, "mice": []}
 
@@ -235,6 +242,33 @@ class SquadBrain:
                     reserved_move_ends.add(dodge[-1])
                     self.mouse_roles[mid] = "DODGE_BALL"
 
+        if self.mode == "adaptive" and world.enemies:
+            occupied = {m.pos for m in all_stable}
+            for mid in sorted(carriers, key=lambda i: (-world.mice[i].coins, i)):
+                route = self.delivery_routes.get(mid)
+                if not route:
+                    continue
+                mouse = world.mice[mid]
+                if mid in commands:
+                    path = new_last_paths.get(mid, [])
+                else:
+                    path = self._finalize_turn_path(world, mouse, route,
+                                                    reserved_move_ends | (occupied - {mouse.pos}), False)
+                end = path[-1] if path else mouse.pos
+                self.escort = choose_escort(world, mouse, end, route,
+                                            carriers | set(commands), previous_guard)
+                if self.escort is None:
+                    continue
+                if mid not in commands:
+                    commands[mid] = {"id": mid, "path": [list(cell) for cell in path]}
+                    new_last_paths[mid] = path
+                    self.mouse_roles[mid] = "EVAC_EXIT" if path else "EVAC_WAIT"
+                reserved_move_ends.add(end)
+                guard = self.escort.guard.id
+                hunter_ids.discard(guard)
+                wing_of.pop(guard, None)
+                break
+
         protected = carriers | set(commands)
         protected.update(m.id for m in world.mice.values() if m.coins >= 2)
         if self.scout_id is not None:
@@ -243,8 +277,17 @@ class SquadBrain:
         dash_cmds = self._plan_dashes(world, threats, hunter_ids, reserved_dash_ends, protected)
         for mid, cmd in dash_cmds.items():
             commands[mid] = cmd
-            self.mouse_roles[mid] = "DASH_KILL"
+            self.mouse_roles[mid] = "ESCORT_DASH" if self.escort and mid == self.escort.guard.id else "DASH_KILL"
         reserved_move_ends.update(reserved_dash_ends)
+        if self.escort and self.escort.guard.id not in commands:
+            guard = self.escort.guard
+            occupied = {m.pos for m in all_stable if m.id != guard.id}
+            occupied.update(enemy.pos for enemy in world.enemies.values())
+            cmd, path = self.escort.cover_move(world, occupied | reserved_move_ends)
+            commands[guard.id] = cmd
+            new_last_paths[guard.id] = path
+            reserved_move_ends.add(path[-1] if path else guard.pos)
+            self.mouse_roles[guard.id] = "ESCORT_COVER"
 
         # 4. Per-wing shared targets & anchors!
         frontiers = self._extract_frontiers(world) if diver_ids else []
@@ -344,6 +387,7 @@ class SquadBrain:
 
     def _select_couriers(self, world: WorldState, turns_left: int,
                          threats: dict[str, dict[str, Any]]) -> set[str]:
+        self.delivery_routes.clear()
         candidates = []
         late_deliveries: set[str] = set()
         for m in world.mice.values():
@@ -353,7 +397,7 @@ class SquadBrain:
             last_loaded_mouse = len(world.mice) == 1 and m.coins >= 4
             if not world.exit_cells and m.coins < 4 and not committed:
                 continue
-            distances, _ = full_known_bfs(world, m.pos, allow_spawn=False,
+            distances, parents = full_known_bfs(world, m.pos, allow_spawn=False,
                                            avoid_balls=True, avoid_traps=True)
             known_distance = min((distances.get(y * STRIDE + x, math.inf)
                                   for x, y in world.exit_cells), default=math.inf)
@@ -362,6 +406,10 @@ class SquadBrain:
                 travel_turns = math.ceil(known_distance / speed)
                 if travel_turns > turns_left:
                     continue
+                if m.coins >= 5:
+                    goal = min(pos for pos in world.exit_cells
+                               if distances.get(pos[1] * STRIDE + pos[0]) == known_distance)
+                    self.delivery_routes[m.id] = reconstruct_idx_path(parents, m.pos, goal)
                 if travel_turns + 15 >= turns_left:
                     late_deliveries.add(m.id)
                     continue
@@ -382,10 +430,12 @@ class SquadBrain:
                     for idx, d in distances.items()
                 ):
                     continue
-            if not committed and m.id in threats:
+            if not committed and m.id in threats and not (m.coins >= 5 and math.isfinite(known_distance)):
                 continue
             value_per_turn = (15 * m.coins + 1) / max(1, travel_turns)
-            candidates.append((committed, math.isfinite(known_distance), value_per_turn, m.id))
+            confirmed_full_load = m.coins >= 5 and math.isfinite(known_distance)
+            candidates.append((confirmed_full_load, committed, math.isfinite(known_distance),
+                               value_per_turn, m.id))
         if late_deliveries:
             return late_deliveries
         return {max(candidates)[-1]} if candidates else set()
@@ -523,6 +573,12 @@ class SquadBrain:
                 if e.immunity_turns > 0 or m.id not in e.seen_by:
                     continue
                 pre = (e.x - fx, e.y - fy)
+                if self.escort and m.id == self.escort.guard.id:
+                    if (not self.escort.permits_dash(e, pre) or pre in world.exit_cells
+                            or any(ally.pos == pre and ally.id != m.id for ally in world.mice.values())):
+                        continue
+                elif self.escort and pre in (self.escort.guard.pos, self.escort.courier.pos):
+                    continue
                 if abs(m.x - pre[0]) + abs(m.y - pre[1]) > max_r:
                     continue
                 steps_path = find_dash_path(world, m.pos, pre, max_r, allow_spawn=in_spawn)
@@ -649,7 +705,9 @@ class SquadBrain:
                 is_hunter = m.id in hunter_ids
 
                 take_opener = False
-                if o.raw_damage >= 50:
+                if self.escort and m.id == self.escort.guard.id and safe_from_retaliation:
+                    take_opener = True
+                elif o.raw_damage >= 50:
                     take_opener = True
                 elif is_hunter and o.raw_damage >= 30 and (nearby_allies >= 1 or enemy_facing_away or e.dash_cooldown > 0):
                     take_opener = True

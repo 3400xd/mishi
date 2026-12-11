@@ -85,7 +85,7 @@ class AdaptiveTests(unittest.TestCase):
         self.world.mice["0"].coins = 4
         self.world.mice["1"].coins = 5
         self.assertEqual(self.choose(), {"1"})
-        self.assertEqual(self.choose(threats={"1": {}}), {"0"})
+        self.assertEqual(self.choose(threats={"1": {}}), {"1"})
 
     def test_final_delivery_uses_only_reachable_paths(self):
         self.world.mice["0"].coins = 1

@@ -11,6 +11,7 @@ Autonomous multi-agent squad AI for the **DatsEscape** hackathon (`datsteam.dev`
   - `wolfpack` (default): five hunters move together and seek kills.
   - `hybrid`: hunters and center divers.
   - `adaptive`: keeps a hunting group, sends a safe scout toward the exit, and routes loaded couriers to evacuation. This mode is experimental until compared over complete test rounds.
+- `escort.py` — In adaptive mode, one healthy empty mouse covers a courier carrying at least five coins when a visible enemy can approach the known route. The guard follows the courier's planned position and returns to hunting when the approach clears.
 - `visualizer.py` — Real-time HTML5 Canvas radar (`http://127.0.0.1:8765`).
 
 ## Quick Start

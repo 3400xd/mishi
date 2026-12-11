@@ -17,6 +17,7 @@ def full_known_bfs(
     avoid_balls: bool = True,
     avoid_traps: bool = True,
     max_nodes: int = 35000,
+    max_steps: int | None = None,
 ) -> tuple[dict[int, int], dict[int, int]]:
     """
     Ultra-fast integer-packed BFS over the ENTIRE known walkable maze graph!
@@ -55,6 +56,8 @@ def full_known_bfs(
         cur = q.popleft()
         visited_count += 1
         d = dist[cur]
+        if max_steps is not None and d >= max_steps:
+            continue
         nd = d + 1
         cx = cur % STRIDE
         cy = cur // STRIDE
