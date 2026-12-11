@@ -561,10 +561,10 @@ class WorldState:
         if len(outer_pts) < 35:
             return
 
-        # Require meaningful angular span (>= 40 deg) so circle fit is well-conditioned
+        # Require wide angular span (>= 150 deg across the circle) so short arcs never skew (cx, cy)!
         angles.sort()
         span = angles[-1] - angles[0]
-        if span < 40.0:
+        if span < 150.0:
             return
 
         pts = np.array(outer_pts, dtype=np.float64)
@@ -577,7 +577,7 @@ class WorldState:
             if 250.0 <= R <= 550.0 and 200.0 <= cx <= GRID_SIZE - 200 and 200.0 <= cy <= GRID_SIZE - 200:
                 errs = np.abs(np.sqrt((pts[:, 0] - cx) ** 2 + (pts[:, 1] - cy) ** 2) - R)
                 med_err = float(np.median(errs))
-                if med_err < 1.0 and len(pts) >= self.center_confidence * 2.5:
+                if med_err < 0.8 and len(pts) >= self.center_confidence * 2.5:
                     self.center_x = cx
                     self.center_y = cy
                     self.radius_est = R

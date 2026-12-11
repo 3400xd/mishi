@@ -299,14 +299,20 @@ class SquadBrain:
         n = len(world.mice)
         if n == 0 or n > 3 or turns_left < 95:
             return False
-        healthy = sum(1 for m in world.mice.values() if m.hp >= 50 or m.cheese > 0)
-        if n >= 2 and healthy >= 1:
-            return False
-        if n == 1 and healthy >= 1 and next(iter(world.mice.values())).boots > 0:
-            return False
         if self.mode != "wolfpack" and sum(m.coins for m in world.mice.values()) >= 3:
             return False
         penalty = math.ceil(world.estimated_score * 0.005 * (world.expedition_lost + n))
+        # In wolfpack mode, fighting 2v5 with <= 2 mice cuts kill rate by 65%; recall for 5 fresh mice if no free kill right here!
+        if self.mode == "wolfpack" and n <= 2 and penalty <= 4:
+            free_kill_here = any(
+                e.hp <= 50 and e.immunity_turns == 0 and any(m.dash_cooldown == 0 and m.id in e.seen_by for m in world.mice.values())
+                for e in world.enemies.values()
+            )
+            if not free_kill_here:
+                return True
+        healthy = sum(1 for m in world.mice.values() if m.hp >= 50 or m.cheese > 0)
+        if healthy >= 1:
+            return False
         return penalty <= 5
 
     @staticmethod
