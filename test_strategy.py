@@ -219,6 +219,95 @@ class TrapTests(unittest.TestCase):
         self.assertEqual(brain._find_ball_dodge(world, mouse, {(10, 11)}), [])
         self.assertEqual(brain._find_ball_dodge(world, mouse, set()), [(10, 11)])
 
+    def test_trap_and_teleport_recorded_from_moves_without_trap_events(self):
+        world = WorldState(round_id="test")
+        brain = SquadBrain(mode="adaptive")
+        brain.last_paths = {
+            "m1": [(11, 10), (12, 10), (13, 10)],
+            "m2": [(21, 20), (22, 20), (23, 20)],
+        }
+        world.update({
+            "roundId": "test",
+            "turnNo": 20,
+            "moves": [
+                {"mouseId": "m1", "action": "move", "steps": 2, "reason": "teleport", "position": [99, 99]},
+                {"mouseId": "m2", "action": "move", "steps": 1, "reason": "trap", "position": [21, 20]},
+            ],
+        }, 1000.0)
+        brain.process_feedback(world)
+        # Teleport entrance is prev_path[steps-1] = (12, 10), NOT destination (99, 99)
+        self.assertIn((12, 10), world.known_traps)
+        self.assertEqual(world.known_traps[(12, 10)].trap_type, "teleport")
+        self.assertNotIn((99, 99), world.known_traps)
+        # Hatch is at (21, 20)
+        self.assertIn((21, 20), world.known_traps)
+        self.assertEqual(world.known_traps[(21, 20)].trap_type, "hatch")
+        # Disabled for 6 turns after trigger turn (19 + 6 = 25)
+        self.assertEqual(world.known_traps[(12, 10)].disabled_until, 25)
+
+
+class MapMemoryAndScoutTests(unittest.TestCase):
+    def test_mapmem_save_match_load_and_conflict_purge(self):
+        import tempfile
+        from config import EXIT, WALL
+        from mapmem import save_map, try_match_and_load, validate_or_purge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            map_dir = Path(tmp)
+            # Round 1: explore 200 cells + walls + exit + trap
+            w1 = WorldState(round_id="r1")
+            w1.arena_size = (823, 823)
+            for x in range(100, 120):
+                for y in range(100, 110):
+                    w1._set_cell(x, y, CELL)
+            for x in range(100, 120):
+                w1._set_cell(x, 99, WALL)
+            w1._set_cell(411, 411, EXIT)
+            w1.record_trap(105, 105, "teleport", 10)
+            saved = save_map(w1, map_dir)
+            self.assertIsNotNone(saved)
+
+            # Round 2 (same map): observe 25 matching cells -> loads full map + exit + trap
+            w2 = WorldState(round_id="r2")
+            w2.arena_size = (823, 823)
+            for x in range(100, 105):
+                for y in range(100, 105):
+                    w2._set_cell(x, y, CELL)
+            matched = try_match_and_load(w2, map_dir)
+            self.assertTrue(matched)
+            self.assertTrue(w2.mem_valid)
+            self.assertIn((411, 411), w2.exit_cells)
+            self.assertIn((105, 105), w2.known_traps)
+
+            # Simulate random final map: 2 live wall contradictions -> instant purge!
+            w2._set_cell(110, 105, WALL)  # was CELL in memory
+            w2._set_cell(111, 105, WALL)  # was CELL in memory
+            purged = validate_or_purge(w2)
+            self.assertTrue(purged)
+            self.assertFalse(w2.mem_valid)
+            self.assertNotIn((411, 411), w2.exit_cells)
+            self.assertNotIn((105, 105), w2.known_traps)
+
+    def test_deep_scout_kept_after_hatch_hit(self):
+        world = WorldState(round_id="r_scout")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        world.update({
+            "roundId": "r_scout",
+            "turnNo": 50,
+            "size": [823, 823],
+            "mice": [
+                {"id": "s1", "position": [650, 230], "facing": "left", "hp": 50, "speed": 5},
+                {"id": "h1", "position": [790, 411], "facing": "up", "hp": 100, "speed": 5},
+                {"id": "h2", "position": [791, 411], "facing": "up", "hp": 100, "speed": 5},
+                {"id": "h3", "position": [792, 411], "facing": "up", "hp": 100, "speed": 5},
+            ],
+        }, 1000.0)
+        brain = SquadBrain(mode="adaptive")
+        brain.scout_id = "s1"
+        chosen = brain._select_scout(world, turns_left=500, threats={})
+        self.assertEqual(chosen, "s1")
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):

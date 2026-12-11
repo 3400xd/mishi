@@ -10,6 +10,7 @@ import orjson
 from api import RateLimitedAPI
 from brain import SquadBrain
 from config import BotConfig, SERVERS
+from mapmem import save_map, try_match_and_load, validate_or_purge
 from visualizer import LiveVisualizer
 from world import WorldState
 
@@ -91,6 +92,7 @@ def main() -> None:
     cfg.enable_viz = not args.no_viz
     cfg.viz_port = args.port
     cfg.log_dir.mkdir(parents=True, exist_ok=True)
+    map_dir = cfg.log_dir / "maps"
 
     api = RateLimitedAPI(cfg)
     prod_watch_api: RateLimitedAPI | None = None
@@ -181,6 +183,8 @@ def main() -> None:
             arena_received_at = time.monotonic()
 
             if rid != last_round_id:
+                if last_round_id:
+                    save_map(world, map_dir)
                 print(f"[{current_env.upper()} ROUND] New round: {rid} (turn {tno})", flush=True)
                 if round_log is not None:
                     round_log.close()
@@ -204,6 +208,8 @@ def main() -> None:
             t_think0 = time.monotonic()
             now_ts = time.time()
             world.update(arena, now_ts)
+            validate_or_purge(world)
+            try_match_and_load(world, map_dir)
 
             payload = brain.decide(world, now_ts)
             think_ms = (time.monotonic() - t_think0) * 1000.0
@@ -232,6 +238,8 @@ def main() -> None:
 
             last_turn_acted = tno
             turns_played += 1
+            if tno > 0 and tno % 40 == 0:
+                save_map(world, map_dir)
 
             turns_left = world.turns_left(now_ts)
             if round_log is not None:
@@ -272,6 +280,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("[BOT] Interrupted by user.", flush=True)
     finally:
+        save_map(world, map_dir)
         if round_log is not None:
             round_log.close()
         if viz:

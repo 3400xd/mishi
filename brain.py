@@ -69,6 +69,8 @@ class SquadBrain:
         self.blacklisted_goals: dict[tuple[int, int], int] = {}
         self.courier_ids: set[str] = set()
         self.scout_id: str | None = None
+        self.scout_wait_turns: int = 0
+        self.stuck_scouts: dict[str, int] = {}
         self.escort: Escort | None = None
         self.delivery_routes: dict[str, list[tuple[int, int]]] = {}
         self.round_id: str = ""
@@ -83,6 +85,8 @@ class SquadBrain:
         self.blacklisted_goals.clear()
         self.courier_ids.clear()
         self.scout_id = None
+        self.scout_wait_turns = 0
+        self.stuck_scouts.clear()
         self.escort = None
         self.delivery_routes.clear()
 
@@ -116,6 +120,26 @@ class SquadBrain:
             elif reason == "wall" and prev_path and steps_done < len(prev_path):
                 bx, by = prev_path[steps_done]
                 world._set_cell(bx, by, WALL)
+            elif reason == "teleport":
+                # Teleport entrance is the cell stepped onto (prev_path[steps_done-1]),
+                # or the previous position if steps_done == 0 (reactivated underfoot).
+                tpos: tuple[int, int] | None = None
+                if steps_done > 0 and prev_path and steps_done <= len(prev_path):
+                    tpos = prev_path[steps_done - 1]
+                elif steps_done == 0 and mid in world.prev_mice:
+                    tpos = world.prev_mice[mid].pos
+                if tpos is not None:
+                    world.record_trap(tpos[0], tpos[1], "teleport", world.turn_no - 1)
+            elif reason == "trap":
+                # Hatch or rolling ball hit. Record stationary hatch if not a known ball sweep cell.
+                pos_raw = mv.get("position")
+                tpos = None
+                if pos_raw and len(pos_raw) == 2:
+                    tpos = (int(pos_raw[0]), int(pos_raw[1]))
+                elif steps_done > 0 and prev_path and steps_done <= len(prev_path):
+                    tpos = prev_path[steps_done - 1]
+                if tpos is not None and tpos not in world.prev_ball_danger_cells:
+                    world.record_trap(tpos[0], tpos[1], "hatch", world.turn_no - 1)
 
         for mid, m in world.mice.items():
             hist = self.mouse_pos_hist.setdefault(mid, [])
@@ -372,20 +396,32 @@ class SquadBrain:
         ):
             return None
         current = world.mice.get(self.scout_id)
-        if current is not None and current.id not in threats and (current.hp > 75 or current.cap or current.cheese):
-            return current.id
+        if current is not None:
+            if self.stuck_scouts.get(current.id, 0) > getattr(world, "turn_no", 0):
+                current = None
+            else:
+                radius = getattr(world, "radius_est", 0.0)
+                deep_inside = radius > 30.0 and world.dist_to_center(current.x, current.y) < radius - 25.0
+                if deep_inside:
+                    return current.id
+                if current.id not in threats and (current.hp > 75 or current.cap or current.cheese):
+                    return current.id
         # A replacement scout still leaves at least three mice together.
         if len(world.mice) < 4:
             return None
         candidates = [m for m in world.mice.values()
                       if not self._is_in_spawn(world, m) and m.id not in threats
+                      and self.stuck_scouts.get(m.id, 0) <= world.turn_no
                       and m.hp >= 75 and (m.hp > 75 or m.cap or m.cheese)
                       and world.dist_to_center(m.x, m.y) * 1.8 / max(1, m.speed) + 50 < turns_left]
         if not candidates:
             return None
-        return max(candidates, key=lambda m: (
+        chosen_id = max(candidates, key=lambda m: (
             bool(m.cap), m.coins, m.boots, m.hp, -world.dist_to_center(m.x, m.y), m.id,
         )).id
+        if chosen_id != self.scout_id:
+            self.scout_wait_turns = 0
+        return chosen_id
 
     def _select_couriers(self, world: WorldState, turns_left: int,
                          threats: dict[str, dict[str, Any]]) -> set[str]:
@@ -703,6 +739,16 @@ class SquadBrain:
                 enemy_facing_away = (m.x - e.x) * efx + (m.y - e.y) * efy < 0
                 safe_from_retaliation = (m.id not in threats) and (e.dash_cooldown > 0 or enemy_facing_away)
                 if not safe_from_retaliation and (m.hp < 70 or nearby_allies < 2):
+                    continue
+                # Avoid jumping into 1v3+ enemy clusters on a non-lethal opener dash!
+                enemy_backup = sum(
+                    1
+                    for oe in world.enemies.values()
+                    if oe.id != e.id
+                    and oe.dash_cooldown == 0
+                    and abs(oe.x - o.stop_cell[0]) + abs(oe.y - o.stop_cell[1]) <= oe.max_dash_range + 2
+                )
+                if enemy_backup >= 2 and nearby_allies <= enemy_backup and m.armor == 0:
                     continue
                 is_hunter = m.id in hunter_ids
 
@@ -1416,19 +1462,27 @@ class SquadBrain:
 
         best_fr = None
         best_fr_score = -1e18
+        my_dc = world.dist_to_center(m.x, m.y)
         for fx, fy, unk_cnt, dc, d in reachable_frontiers:
             if is_diver and min_reach_dc < R - 12.0 and dc > R - 10.0:
                 continue
-            depth_val = (R - dc) * 12.0
-            opening_bonus = 24.0 if unk_cnt >= 4 else (8.0 if unk_cnt >= 2 else -25.0)
-            sticky = 70.0 if (cur_goal is not None and fx == cur_goal[0] and fy == cur_goal[1]) else 0.0
+            if cautious:
+                depth_val = (R - dc) * 8.0 + (45.0 if dc < my_dc - 3.0 else 0.0)
+                opening_bonus = 24.0 if unk_cnt >= 4 else (8.0 if unk_cnt >= 2 else -25.0)
+                sticky = 110.0 if (cur_goal is not None and fx == cur_goal[0] and fy == cur_goal[1]) else 0.0
+                dist_pen = d * 1.4
+            else:
+                depth_val = (R - dc) * 12.0
+                opening_bonus = 24.0 if unk_cnt >= 4 else (8.0 if unk_cnt >= 2 else -25.0)
+                sticky = 70.0 if (cur_goal is not None and fx == cur_goal[0] and fy == cur_goal[1]) else 0.0
+                dist_pen = float(d)
             repel = sum(
                 (18.0 - math.hypot(fx - cfx, fy - cfy)) * 3.0
                 for cfx, cfy in claimed_frontiers
                 if math.hypot(fx - cfx, fy - cfy) < 18.0
             )
             revisit = min(40, world.visited[fy * STRIDE + fx] * 2) if cautious else 0
-            score = depth_val + opening_bonus + sticky - d - repel - revisit
+            score = depth_val + opening_bonus + sticky - dist_pen - repel - revisit
             if score > best_fr_score:
                 best_fr_score = score
                 best_fr = (fx, fy)
@@ -1439,6 +1493,8 @@ class SquadBrain:
             full_path = reconstruct_idx_path(parent_idx, m.pos, best_fr)
             step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
             if step_path:
+                if m.id == self.scout_id:
+                    self.scout_wait_turns = 0
                 return (
                     {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
                     step_path,
@@ -1451,6 +1507,13 @@ class SquadBrain:
                 x, y = m.x + dx, m.y + dy
                 if direction != m.facing and world.in_bounds(x, y) and world.cell_type(x, y) == UNKNOWN:
                     return {"id": m.id, "facing": direction}, [], "SCOUT_LOOK"
+            # If trapped in a sealed pocket with no reachable frontiers, release scout role so another mouse explores.
+            if m.id == self.scout_id:
+                self.scout_wait_turns += 1
+                if self.scout_wait_turns >= 2:
+                    self.stuck_scouts[m.id] = world.turn_no + 30
+                    self.scout_id = None
+                    self.scout_wait_turns = 0
         return {"id": m.id}, [], "WAIT"
 
     def _center_probe(

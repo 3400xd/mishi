@@ -118,6 +118,7 @@ class LootItem:
     amount: int = 1
     bag_contents: dict[str, int] | None = None
     last_seen_turn: int = 0
+    speculative: bool = False  # remembered from a previous round, not seen yet
 
 
 class WorldState:
@@ -149,11 +150,19 @@ class WorldState:
         self.balls: list[BallState] = []
         self.ball_danger_cells: set[tuple[int, int]] = set()
         self.ball_danger_edges: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+        self.prev_ball_danger_cells: set[tuple[int, int]] = set()
 
         # Persistent loot & traps
         # Keyed by (x, y, kind) so a cell can hold multiple item types if needed
         self.loot: dict[tuple[int, int, str], LootItem] = {}
         self.known_traps: dict[tuple[int, int], KnownTrap] = {}
+
+        # Cross-round map memory bookkeeping (see mapmem.py)
+        self.mem_origin: Any = None  # numpy bool grid: cells filled from memory and not yet re-observed
+        self.mem_confirms: int = 0
+        self.mem_conflicts: int = 0
+        self.mem_id: str | None = None
+        self.mem_valid: bool = False
 
         # Expedition & score tracking
         self.expedition_id: int = 0
@@ -212,6 +221,13 @@ class WorldState:
             return
         idx = y * STRIDE + x
         cur = self.grid[idx]
+        if self.mem_origin is not None and self.mem_origin[idx]:
+            # First live look at a cell that came from memory: confirm or contradict it.
+            if (cur != WALL) == (val != WALL):
+                self.mem_confirms += 1
+            else:
+                self.mem_conflicts += 1
+            self.mem_origin[idx] = False
         # Preserve SPAWN and EXIT designations once discovered
         if val == CELL and cur in (SPAWN, EXIT):
             return
@@ -486,6 +502,7 @@ class WorldState:
             del self.enemy_memory[eid]
 
         # 7. Parse visible rolling balls & simulate their exact next-turn sweep
+        self.prev_ball_danger_cells = self.ball_danger_cells
         self.balls = []
         self.ball_danger_cells = set()
         self.ball_danger_edges = set()
@@ -604,6 +621,16 @@ class WorldState:
                     self.center_confidence = min(95.0, float(len(pts)) / 2.5)
         except Exception:
             pass
+
+    def record_trap(self, x: int, y: int, trap_type: str, triggered_turn: int) -> None:
+        if not self.in_bounds(x, y):
+            return
+        self.known_traps[(x, y)] = KnownTrap(
+            x=x,
+            y=y,
+            trap_type=trap_type,
+            disabled_until=triggered_turn + TRAP_DISABLE_TURNS,
+        )
 
     def mark_spawn_wall(self, x: int, y: int) -> None:
         self._set_cell(x, y, SPAWN)
