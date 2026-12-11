@@ -159,22 +159,14 @@ class SquadBrain:
         else:
             hunter_list = all_stable[:3] if len(all_stable) >= 3 else all_stable
 
-        # Split hunters into Wing Alpha (CW = +1, first 3 mice) and Wing Beta (CCW = -1, remaining 2 mice)!
-        # If <= 3 hunters alive, keep them all together in Wing Alpha (+1) so they still have lethal focus-fire!
+        # Keep ALL 5 hunters together in ONE unified 5-lane abreast phalanx (CW = +1)!
+        # 5 mice together = 5^2 Lanchester firepower (zero isolated 2v5 deaths) while distinct
+        # radial lanes (0..4) keep all 5 side-by-side with clear unoccluded `seenBy` LOS!
         wing_of: dict[str, int] = {}
         lane_of: dict[str, int] = {}
-        if len(hunter_list) >= 4:
-            for i, hm in enumerate(hunter_list):
-                if i < 3:
-                    wing_of[hm.id] = 1   # Wing Alpha: CW (3 mice)
-                    lane_of[hm.id] = i   # Lanes 0, 1, 2
-                else:
-                    wing_of[hm.id] = -1  # Wing Beta: CCW (2 mice)
-                    lane_of[hm.id] = i - 3  # Lanes 0, 1
-        else:
-            for i, hm in enumerate(hunter_list):
-                wing_of[hm.id] = 1
-                lane_of[hm.id] = i
+        for i, hm in enumerate(hunter_list):
+            wing_of[hm.id] = 1
+            lane_of[hm.id] = i
 
         hunter_ids = set(wing_of.keys())
         diver_ids = {m.id for m in all_stable if m.id not in hunter_ids}
@@ -235,11 +227,13 @@ class SquadBrain:
         }
 
         remaining = [m for mid, m in world.mice.items() if mid not in commands]
+        # Wounded mice (hp <= 60) plan FIRST so they get first claim on life-saving cheese/armor & safe kite tiles!
         remaining.sort(
             key=lambda m: (
                 0 if self._is_in_spawn(world, m) else 1,
                 0 if self._should_evacuate(world, m, turns_left) else 1,
-                -m.hp,
+                0 if m.hp <= 60 else 1,
+                m.hp,
                 m.id,
             )
         )
@@ -610,9 +604,16 @@ class SquadBrain:
             room = m.max_cheese - m.cheese
             if room <= 0:
                 return 0.0
-            base = 95.0 if m.cheese == 0 else 45.0
-            if m.hp <= 55:
-                base += 170.0
+            # Leave ground cheese for wounded / 0-cheese teammates if any teammate nearby needs it!
+            ally_needs_cheese = any(
+                om.id != m.id and om.hp <= 65 and om.cheese == 0 and abs(om.x - item.x) + abs(om.y - item.y) <= 30
+                for om in world.mice.values()
+            )
+            if m.hp > 75 and (m.cheese >= 1 or ally_needs_cheese):
+                return (15.0 if not ally_needs_cheese else 0.0) * age_decay
+            base = 110.0 if m.cheese == 0 else 45.0
+            if m.hp <= 65:
+                base += 190.0
             return base * age_decay
         if k == "belt":
             return (90.0 if m.belt == 0 else 0.0) * age_decay
@@ -898,8 +899,8 @@ class SquadBrain:
             # Lagging behind wingmates -> catch up faster
             advance = 0.14 * wing_dir
         target_ang = my_ang + advance
-        # Distinct radial lanes across the 5-cell outer ring width: R-3.0, R-5.0, R-7.0!
-        r_lane = R - 3.0 - (lane_idx % 3) * 2.0
+        # Distinct radial lanes across the 6-cell outer ring width: R-2.0, R-3.3, R-4.6, R-5.9, R-7.2!
+        r_lane = R - 2.0 - (lane_idx % 5) * 1.3
         wx = world.center_x + r_lane * math.cos(target_ang)
         wy = world.center_y + r_lane * math.sin(target_ang)
 
@@ -980,7 +981,7 @@ class SquadBrain:
             return step_path
         ideal = full_path[min(m.speed, len(full_path)) - 1]
         R = world.radius_est
-        r_lane = R - 3.0 - (lane_idx % 3) * 2.0
+        r_lane = R - 2.0 - (lane_idx % 5) * 1.3
         best_alt: tuple[int, int] | None = None
         best_sc = -1e18
         for idx, d in dist_idx.items():

@@ -7,8 +7,8 @@ Autonomous multi-agent squad AI for the **DatsEscape** hackathon (`datsteam.dev`
 - `api.py` — Persistent HTTP/1.1 keep-alive client with strict `<= 3 req/s` sliding-window rate limiter.
 - `world.py` — Persistent `1200x1200` Fog-of-War world state, circle-fit maze geometry, hidden-bag & `N+6` trap tracker, 6-cell rolling ball trajectory simulator.
 - `pathfinding.py` — Integer-packed full known-graph BFS & dash pathfinder.
-- `brain.py` — **v12 Two-Wing Abreast Wolf-Pack & Hybrid Squad AI**:
-  - `wolfpack` mode: Two-wing outer-ring strike force (Wing Alpha 3 mice CW, Wing Beta 2 mice CCW) in parallel radial lanes — zero teammate LOS (`seenBy`) occlusion, zero `reserved_ends` traffic jams, direct `1..speed` end-cell aiming-while-moving, enemy velocity prediction (`e.walked`), lethal-phase unique-max-damage kill-stealing, low-HP kiting, and crippled-squad recall.
+- `brain.py` — **v13 Unified 5-Lane Abreast Wolf-Pack & Hybrid Squad AI**:
+  - `wolfpack` mode: All 5 mice sweep together as one overwhelming 5-lane abreast phalanx (`5^2` Lanchester firepower, zero isolated 2v5 losses, zero teammate LOS `seenBy` occlusion, zero `reserved_ends` traffic jams), direct `1..speed` aiming-while-moving with enemy velocity prediction (`e.walked`), wounded-first cheese/armor distribution, lethal-phase unique-max-damage kill-stealing, low-HP kiting, and crippled-squad recall.
   - `hybrid` mode: 3 outer-ring hunters + 2 deep center divers with 2-cell corridor pinhole filtering.
 - `visualizer.py` — Real-time HTML5 Canvas radar (`http://127.0.0.1:8765`).
 
