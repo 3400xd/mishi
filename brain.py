@@ -74,6 +74,10 @@ class SquadBrain:
         self.stuck_scouts: dict[str, int] = {}
         self.escort: Escort | None = None
         self.delivery_routes: dict[str, list[tuple[int, int]]] = {}
+        self.patrol_dir: int = 1
+        self.empty_patrol_turns: int = 0
+        self.enemy_flow_cw: float = 0.0
+        self.last_dir_flip_turn: int = -100
         self.round_id: str = ""
 
     def reset(self, round_id: str) -> None:
@@ -91,6 +95,10 @@ class SquadBrain:
         self.stuck_scouts.clear()
         self.escort = None
         self.delivery_routes.clear()
+        self.patrol_dir = 1
+        self.empty_patrol_turns = 0
+        self.enemy_flow_cw = 0.0
+        self.last_dir_flip_turn = -100
 
     def process_feedback(self, world: WorldState) -> None:
         if self.last_dash_targets:
@@ -230,13 +238,41 @@ class SquadBrain:
             eligible = [m for m in all_stable if m.id not in carriers and m.id not in scout_set]
             hunter_list = eligible[:-1] if self.mode == "hybrid" and len(eligible) == 5 and not world.exit_cells else eligible
 
-        # Keep ALL 5 hunters together in ONE unified 5-lane abreast phalanx (CW = +1)!
-        # 5 mice together = 5^2 Lanchester firepower (zero isolated 2v5 deaths) while distinct
-        # radial lanes (0..4) keep all 5 side-by-side with clear unoccluded `seenBy` LOS!
+        # Update dynamic counter-flow patrol direction so our 5-mouse phalanx runs HEAD-ON
+        # into enemy outer-ring traffic (10 cells/turn closing speed vs 0 same-direction!).
+        if world.enemies:
+            self.empty_patrol_turns = 0
+            cx, cy = world.center_x, world.center_y
+            for e in world.enemies.values():
+                if len(e.walked) >= 2:
+                    x0, y0 = e.walked[0]
+                    x1, y1 = e.walked[-1]
+                    # Cross product (r x v) determines angular direction around center
+                    cross = (e.x - cx) * (y1 - y0) - (e.y - cy) * (x1 - x0)
+                    if abs(cross) > 50.0:
+                        self.enemy_flow_cw = self.enemy_flow_cw * 0.92 + (1.0 if cross > 0 else -1.0)
+        else:
+            self.empty_patrol_turns += 1
+            if (
+                self.mode == "wolfpack"
+                and self.empty_patrol_turns >= 20
+                and world.turn_no - self.last_dir_flip_turn >= 30
+            ):
+                # Prefer running opposite the observed enemy ring flow; otherwise flip to sweep back!
+                if abs(self.enemy_flow_cw) >= 2.0:
+                    desired = -1 if self.enemy_flow_cw > 0 else 1
+                    self.patrol_dir = desired if desired != self.patrol_dir else -self.patrol_dir
+                else:
+                    self.patrol_dir = -self.patrol_dir
+                self.empty_patrol_turns = 0
+                self.last_dir_flip_turn = world.turn_no
+
+        # Keep ALL 5 hunters together in ONE unified 5-lane abreast phalanx!
         wing_of: dict[str, int] = {}
         lane_of: dict[str, int] = {}
+        active_dir = self.patrol_dir if self.mode == "wolfpack" else 1
         for i, hm in enumerate(hunter_list):
-            wing_of[hm.id] = 1
+            wing_of[hm.id] = active_dir
             lane_of[hm.id] = i
 
         hunter_ids = set(wing_of.keys())
@@ -909,6 +945,8 @@ class SquadBrain:
                 enemy_facing_away = (m.x - e.x) * efx + (m.y - e.y) * efy < 0
                 safe_from_retaliation = (m.id not in threats) and (e.dash_cooldown > 0 or enemy_facing_away)
                 if not doomed_last_stand:
+                    if m.coins >= 4 and self.mode == "wolfpack":
+                        continue
                     if not safe_from_retaliation and (m.hp < 70 or nearby_allies < 2):
                         continue
                     # Avoid jumping into 1v3+ enemy clusters on a non-lethal opener dash!
@@ -927,9 +965,32 @@ class SquadBrain:
                         continue
                 is_hunter = m.id in hunter_ids
 
+                # Salvo sync: hold a lone 30-HP poke on a full-100-HP enemy if 2+ allies are arriving
+                # next turn for a synchronized 110-HP 1-turn execution!
+                ready_reinforcements = sum(
+                    1
+                    for om in world.mice.values()
+                    if om.id != m.id
+                    and om.id not in used_mice
+                    and om.dash_cooldown <= 1
+                    and abs(om.x - e.x) + abs(om.y - e.y) <= 11
+                )
+                already_hit_this_turn = any(
+                    tid == e.id for tid, _ in self.last_dash_targets.values()
+                )
+                hold_for_salvo = (
+                    not doomed_last_stand
+                    and not already_hit_this_turn
+                    and o.raw_damage < 50
+                    and e.hp >= 90
+                    and ready_reinforcements >= 2
+                )
+
                 take_opener = False
                 if doomed_last_stand:
                     take_opener = True
+                elif hold_for_salvo:
+                    take_opener = False
                 elif self.escort and m.id == self.escort.guard.id and safe_from_retaliation:
                     take_opener = True
                 elif o.raw_damage >= 50:
@@ -1136,6 +1197,9 @@ class SquadBrain:
         best_e: EnemyState | None = None
         best_score = -1e9
         R = world.radius_est
+        squad_x = sum(h.x for h in hs) / len(hs)
+        squad_y = sum(h.y for h in hs) / len(hs)
+        max_our_speed = max(h.speed for h in hs)
         for e in world.enemies.values():
             if e.immunity_turns > 1:  # Never stall on multi-turn immune enemies!
                 continue
@@ -1151,14 +1215,36 @@ class SquadBrain:
                 for oe in world.enemies.values()
                 if abs(oe.x - e.x) + abs(oe.y - e.y) <= 18
             )
+            # Third-party cleanup: 2 rival enemy teams brawling nearby -> free wounded kills!
+            rival_brawl = any(
+                oe.team_id and e.team_id and oe.team_id != e.team_id
+                and abs(oe.x - e.x) + abs(oe.y - e.y) <= 16
+                for oe in world.enemies.values()
+            )
+            brawl_bonus = 95.0 if rival_brawl else 0.0
+
+            # Anti-fruitless chase: skip distant full-HP runners fleeing at >= our speed;
+            # prioritize enemies running head-on into our phalanx!
+            chase_adj = 0.0
+            if len(e.walked) >= 2:
+                vx = e.walked[-1][0] - e.walked[0][0]
+                vy = e.walked[-1][1] - e.walked[0][1]
+                away_dot = vx * (e.x - squad_x) + vy * (e.y - squad_y)
+                if away_dot > 0 and min_d > 18 and e.hp > 50 and e.speed >= max_our_speed:
+                    chase_adj = -75.0
+                elif away_dot < 0:
+                    chase_adj = 35.0
+
             outnumbered_pen = (
                 -180.0 if (self.mode == "adaptive" and enemy_cluster >= len(hs) + 1)
                 else (40.0 if (self.mode == "adaptive" and enemy_cluster <= len(hs)) else 0.0)
             )
             score = (
-                (160.0 if e.hp <= 50 and e.armor == 0 else (95.0 if e.hp <= 80 else 50.0))
+                (180.0 if e.hp <= 50 and e.armor == 0 else (105.0 if e.hp <= 80 else 50.0))
                 + 30.0 * e.boots
                 + 20.0 * e.coins
+                + brawl_bonus
+                + chase_adj
                 + outnumbered_pen
                 - avg_d * 2.2
                 - e.armor * 25.0
@@ -1487,7 +1573,7 @@ class SquadBrain:
             advance = 0.14 * wing_dir
         target_ang = my_ang + advance
         # Distinct radial lanes across the 6-cell outer ring width: R-2.0, R-3.3, R-4.6, R-5.9, R-7.2!
-        r_lane = R - 2.0 - (lane_idx % 5) * 1.3
+        r_lane = R - 4.0 - (lane_idx % 5) * 1.1
         wx = world.center_x + r_lane * math.cos(target_ang)
         wy = world.center_y + r_lane * math.sin(target_ang)
 
@@ -1522,7 +1608,7 @@ class SquadBrain:
         # don't pile into the same cell and trigger a 5-way collision cascade!
         best_out: tuple[int, int] | None = None
         best_out_sc = -1e18
-        r_target = R - 2.0 - (lane_idx % 5) * 1.3
+        r_target = R - 4.0 - (lane_idx % 5) * 1.1
         for idx, d in dist_idx.items():
             if d == 0 or d > 85:
                 continue
@@ -1573,7 +1659,7 @@ class SquadBrain:
             return step_path
         ideal = full_path[min(m.speed, len(full_path)) - 1]
         R = world.radius_est
-        r_lane = R - 2.0 - (lane_idx % 5) * 1.3
+        r_lane = R - 4.0 - (lane_idx % 5) * 1.1
         best_alt: tuple[int, int] | None = None
         best_sc = -1e18
         for idx, d in dist_idx.items():

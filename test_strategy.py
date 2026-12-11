@@ -647,6 +647,47 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         w0_cmd = next(c for c in cmd["mice"] if c["id"] == "w0")
         self.assertEqual(w0_cmd["facing"], "left")
 
+    def test_third_party_brawl_beats_fleeing_runner_and_counterflow_flips(self):
+        world = WorldState(round_id="r_v21")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, 411] for x in range(795, 815)]
+        world.update({
+            "roundId": "r_v21",
+            "turnNo": 100,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [805, 411], "facing": "up", "hp": 100, "speed": 5},
+                {"id": "w1", "position": [806, 411], "facing": "up", "hp": 100, "speed": 5},
+                {"id": "w2", "position": [807, 411], "facing": "up", "hp": 100, "speed": 5},
+            ],
+            "enemy": [
+                # Fleeing full-HP runner 25 cells away moving further away
+                {"id": "e_run", "teamId": "tA", "position": [805, 386], "facing": "up", "hp": 100, "speed": 5,
+                 "walked": [[805, 391], [805, 386]]},
+                # Two rival teams brawling 30 cells away -> third-party target!
+                {"id": "e_b1", "teamId": "tB", "position": [805, 441], "facing": "down", "hp": 80, "speed": 5},
+                {"id": "e_b2", "teamId": "tC", "position": [805, 443], "facing": "up", "hp": 80, "speed": 5},
+            ],
+        }, 1000.0)
+        brain = SquadBrain(mode="wolfpack")
+        target = brain._select_wing_hunt_target(world, {"w0", "w1", "w2"})
+        self.assertIsNotNone(target)
+        self.assertIn(target.id, {"e_b1", "e_b2"})
+
+        # After 20 empty patrol turns, patrol_dir flips to sweep counter-flow
+        world.enemies.clear()
+        brain.round_id = "r_v21"
+        brain.patrol_dir = 1
+        brain.empty_patrol_turns = 19
+        brain.last_dir_flip_turn = 10
+        world.turn_no = 101
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain.decide(world, 1001.5)
+        self.assertEqual(brain.patrol_dir, -1)
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):
