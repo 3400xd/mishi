@@ -277,24 +277,20 @@ class SquadBrain:
         return False
 
     def _should_recall(self, world: WorldState, turns_left: int) -> bool:
-        # In wolfpack mode, a 1-mouse remnant can't win 1v3 brawls; respawn 5 fresh hunters if penalty is tiny!
+        # Recall allowed when 1..3 mice remain. If ALL remaining mice are crippled (<50 HP, 0 cheese),
+        # paying 1-4 penalty points for 5 fresh 100-HP hunters yields +15..25 kills!
         n = len(world.mice)
-        if n == 0 or n > 2 or turns_left < 90:
+        if n == 0 or n > 3 or turns_left < 95:
             return False
-        if n == 2:
-            # Only recall 2 mice if BOTH are crippled (<= 40 HP, no cheese, no boots) and score is low
-            if any(m.hp > 40 or m.cheese > 0 or m.boots > 0 for m in world.mice.values()):
-                return False
-            penalty = math.ceil(world.estimated_score * 0.005 * (world.expedition_lost + 2))
-            return penalty <= 2
-        # n == 1:
-        m = next(iter(world.mice.values()))
-        if m.coins >= 3 and self.mode != "wolfpack":
+        healthy = sum(1 for m in world.mice.values() if m.hp >= 50 or m.cheese > 0)
+        if n >= 2 and healthy >= 1:
             return False
-        if m.hp >= 70 and m.boots > 0:
+        if n == 1 and healthy >= 1 and next(iter(world.mice.values())).boots > 0:
             return False
-        penalty = math.ceil(world.estimated_score * 0.005 * (world.expedition_lost + 1))
-        return penalty <= 3
+        if self.mode != "wolfpack" and sum(m.coins for m in world.mice.values()) >= 3:
+            return False
+        penalty = math.ceil(world.estimated_score * 0.005 * (world.expedition_lost + n))
+        return penalty <= 5
 
     @staticmethod
     def _dash_damage(attacker_facing: str, defender_facing: str) -> int:
@@ -486,13 +482,16 @@ class SquadBrain:
                 if o.mouse_id in used_mice:
                     continue
                 m = world.mice[o.mouse_id]
-                if o.boost or m.hp < 50:
+                if o.boost:
                     continue
-                # Preserve spawn immunity for guaranteed kills (don't waste 5-turn shield on a 30-dmg poke!)
                 if m.immunity_turns >= 2:
                     continue
                 efx, efy = DIRS.get(e.facing, (0, 0))
                 enemy_facing_away = (m.x - e.x) * efx + (m.y - e.y) * efy < 0
+                # Check if ANY dash-ready enemy can even see & dash m right now!
+                safe_from_retaliation = (m.id not in threats) and (e.dash_cooldown > 0 or enemy_facing_away)
+                if m.hp < 50 and not safe_from_retaliation:
+                    continue
                 is_hunter = m.id in hunter_ids
 
                 take_opener = False
@@ -501,7 +500,6 @@ class SquadBrain:
                 elif is_hunter and o.raw_damage >= 30 and (nearby_allies >= 1 or enemy_facing_away or e.dash_cooldown > 0):
                     take_opener = True
                 elif is_hunter and o.raw_damage >= 20 and nearby_allies >= 2 and e.armor > 0:
-                    # Strip enemy armor so packmate's backstab deals full 50!
                     take_opener = True
 
                 if take_opener:
@@ -604,9 +602,9 @@ class SquadBrain:
             room = m.max_cheese - m.cheese
             if room <= 0:
                 return 0.0
-            base = 85.0 if m.cheese == 0 else 45.0
-            if m.hp <= 60:
-                base += 80.0
+            base = 95.0 if m.cheese == 0 else 45.0
+            if m.hp <= 55:
+                base += 160.0
             return base * age_decay
         if k == "belt":
             return (90.0 if m.belt == 0 else 0.0) * age_decay
@@ -950,9 +948,9 @@ class SquadBrain:
                 continue
             if is_hunter and world.dist_to_center(item.x, item.y) < R - 18.0:
                 continue
-            if item.kind == "bag" and item.bag_contents is None and d > 20:
+            if item.kind == "bag" and item.bag_contents is None and d > (35 if m.hp <= 50 else 20):
                 continue
-            if d > (25 if is_hunter else 80):
+            if d > (55 if (m.hp <= 55 and item.kind == "cheese") else (28 if is_hunter else 80)):
                 continue
             val = self._item_value_for_mouse(m, item, world)
             if val <= 0.0:
