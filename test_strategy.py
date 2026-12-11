@@ -688,6 +688,50 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         brain.decide(world, 1001.5)
         self.assertEqual(brain.patrol_dir, -1)
 
+    def test_straggler_does_not_blind_main_squad_and_healthy_cd_ignores_ghost(self):
+        world = WorldState(round_id="r_v22")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, 411] for x in range(795, 815)]
+        # Turn 50: enemy visible near main squad
+        world.update({
+            "roundId": "r_v22",
+            "turnNo": 50,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [805, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 2},
+                {"id": "w1", "position": [806, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+                {"id": "w2", "position": [807, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+                # Straggler 120 cells away
+                {"id": "w_far", "position": [700, 520], "facing": "up", "hp": 100, "speed": 5, "dashCooldown": 0},
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "t1", "position": [800, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+            ],
+        }, 1000.0)
+        brain = SquadBrain(mode="wolfpack")
+        # Despite w_far being 120+ cells away, main squad still targets e1!
+        self.assertIsNotNone(brain._select_wing_hunt_target(world, {"w0", "w1", "w2", "w_far"}))
+
+        # Turn 51: e1 disappears into memory (ghost); healthy 100-HP w0 on CD must NOT freeze in DEFEND_TURN!
+        world.update({
+            "roundId": "r_v22",
+            "turnNo": 51,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [805, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 1},
+                {"id": "w1", "position": [806, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+                {"id": "w2", "position": [807, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+            ],
+            "enemy": [],
+        }, 1001.5)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain.decide(world, 1001.5)
+        self.assertNotEqual(brain.mouse_roles.get("w0"), "DEFEND_TURN")
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):

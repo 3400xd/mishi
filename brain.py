@@ -310,13 +310,15 @@ class SquadBrain:
 
             if threat_info is not None and m.armor == 0 and m.immunity_turns == 0:
                 lethal_save = threat_info["max_dmg"] >= m.hp and threat_info["front_dmg"] < m.hp
+                # Only do non-lethal CD damage-mitigation turn against ACTUALLY VISIBLE armed enemies
+                # (don't freeze healthy 100-HP mice in place for stale 1-turn-old blind-spot ghosts!).
                 cd_mitigate = (
                     m.dash_cooldown > 0
-                    and threat_info["max_dmg"] >= 50
-                    and (threat_info["max_dmg"] - threat_info["front_dmg"]) >= 30
+                    and threat_info.get("visible_max_dmg", 0) >= 50
+                    and (threat_info["visible_max_dmg"] - threat_info.get("visible_front_dmg", 0)) >= 30
                 )
                 if lethal_save or cd_mitigate:
-                    face_dir = threat_info["face_dir"]
+                    face_dir = threat_info["face_dir"] if lethal_save else threat_info.get("visible_face_dir", threat_info["face_dir"])
                     if face_dir and face_dir != m.facing:
                         commands[mid] = {"id": mid, "facing": face_dir}
                         reserved_move_ends.add(m.pos)
@@ -713,7 +715,7 @@ class SquadBrain:
         for m in world.mice.values():
             if m.immunity_turns > 0:
                 continue
-            incoming = set()
+            incoming_vis = set()
             for e in world.enemies.values():
                 if e.dash_cooldown > 0:
                     continue
@@ -725,7 +727,8 @@ class SquadBrain:
                 erange = e.boosted_dash_range if e.cheese >= 1 else e.max_dash_range
                 if md <= erange and world.cell_type(*pre) != WALL:
                     # Two attackers facing the same way need the same final cell.
-                    incoming.add(e.facing)
+                    incoming_vis.add(e.facing)
+            incoming = set(incoming_vis)
             for e in recent_unseen:
                 if e.dash_cooldown > 1:
                     continue
@@ -736,7 +739,6 @@ class SquadBrain:
                 md = abs(dx_m) + abs(dy_m)
                 erange = (e.boosted_dash_range if e.cheese >= 1 else e.max_dash_range) + e.speed
                 if md <= erange and md > 0:
-                    # Infer most likely attack direction from enemy's last known position toward us
                     if abs(dx_m) >= abs(dy_m):
                         atk_dir = "right" if dx_m > 0 else "left"
                     else:
@@ -746,10 +748,23 @@ class SquadBrain:
                 damage = {face: sum(self._dash_damage(direction, face) for direction in incoming)
                           for face in DIRS}
                 best_face = min(DIRS, key=lambda face: (damage[face], face != m.facing))
+                if incoming_vis:
+                    v_dmg = {face: sum(self._dash_damage(direction, face) for direction in incoming_vis)
+                             for face in DIRS}
+                    v_best = min(DIRS, key=lambda face: (v_dmg[face], face != m.facing))
+                    vis_max = v_dmg[m.facing]
+                    vis_front = v_dmg[v_best]
+                else:
+                    v_best = best_face
+                    vis_max = 0
+                    vis_front = 0
                 threats[m.id] = {
                     "max_dmg": damage[m.facing],
                     "front_dmg": damage[best_face],
                     "face_dir": best_face,
+                    "visible_max_dmg": vis_max,
+                    "visible_front_dmg": vis_front,
+                    "visible_face_dir": v_best,
                 }
         return threats
 
@@ -931,13 +946,13 @@ class SquadBrain:
                     continue
                 m = world.mice[o.mouse_id]
                 threat = threats.get(m.id)
-                # If this mouse is ALREADY doomed to die on step 5 (even after DEFEND_TURN) and has
-                # no armor, let it fire a full last-stand dash on step 4 (even boosted — cheese drops anyway!).
+                # If this mouse is ALREADY doomed to die on step 5 (or <=30 HP under active threat
+                # without armor — KITE_SAFE won't outrun a step-4 dash!), let it fire a full last-stand dash!
                 doomed_last_stand = (
                     threat is not None
                     and m.armor == 0
                     and m.immunity_turns == 0
-                    and threat["front_dmg"] >= m.hp
+                    and (threat["front_dmg"] >= m.hp or (m.hp <= 30 and threat.get("visible_max_dmg", 0) >= m.hp))
                 )
                 if not doomed_last_stand and (o.boost or m.immunity_turns >= 2):
                     continue
@@ -1204,10 +1219,13 @@ class SquadBrain:
             if e.immunity_turns > 1:  # Never stall on multi-turn immune enemies!
                 continue
             dc = world.dist_to_center(e.x, e.y)
-            if dc < R - 20.0:
+            if dc < R - 26.0:
                 continue
-            avg_d = sum(abs(h.x - e.x) + abs(h.y - e.y) for h in hs) / len(hs)
-            min_d = min(abs(h.x - e.x) + abs(h.y - e.y) for h in hs)
+            dists_h = sorted(abs(h.x - e.x) + abs(h.y - e.y) for h in hs)
+            # Use the closest 3 hunters so one straggler 100 cells away NEVER blinds the main squad!
+            core_k = min(3, len(dists_h))
+            avg_d = sum(dists_h[:core_k]) / core_k
+            min_d = dists_h[0]
             if min_d > 48:
                 continue
             enemy_cluster = sum(
@@ -1253,7 +1271,11 @@ class SquadBrain:
             if score > best_score:
                 best_score = score
                 best_e = e
-        return best_e if best_score > -15.0 else None
+        if best_e is not None:
+            min_best_d = min(abs(h.x - best_e.x) + abs(h.y - best_e.y) for h in hs)
+            if best_score > -15.0 or min_best_d <= 20:
+                return best_e
+        return None
 
     @staticmethod
     def _predict_enemy_pos(world: WorldState, e: EnemyState) -> tuple[int, int]:
@@ -1424,7 +1446,7 @@ class SquadBrain:
             for e in world.enemies.values():
                 if e.immunity_turns > 1:
                     continue
-                if world.dist_to_center(e.x, e.y) < R - 20.0:
+                if world.dist_to_center(e.x, e.y) < R - 26.0:
                     continue
                 ed = dist_idx.get(e.y * STRIDE + e.x)
                 if ed is not None and 0 < ed < best_d:
@@ -1565,13 +1587,17 @@ class SquadBrain:
         # Compute waypoint ~50 cells ahead along this mouse's wing direction & distinct radial lane!
         my_ang = math.atan2(m.y - world.center_y, m.x - world.center_x)
         anchor_ang = math.atan2(pack_anchor[1] - world.center_y, pack_anchor[0] - world.center_x)
-        # Keep wingmates cohesive while never slowing the frontrunner!
+        # Keep wingmates tightly cohesive:
+        # - If lagging behind anchor -> sprint forward faster to catch up!
+        # - If outran anchor by > ~18 cells -> pull BACK toward anchor so no mouse ever splits 100 cells ahead!
         diff = (anchor_ang - my_ang + math.pi) % (2.0 * math.pi) - math.pi
-        advance = 0.115 * wing_dir  # ~50 cells ahead!
-        if diff * wing_dir > 0.08:
-            # Lagging behind wingmates -> catch up faster
-            advance = 0.14 * wing_dir
-        target_ang = my_ang + advance
+        if diff * wing_dir < -0.045:
+            target_ang = anchor_ang
+        else:
+            advance = 0.115 * wing_dir  # ~45 cells ahead!
+            if diff * wing_dir > 0.06:
+                advance = 0.145 * wing_dir
+            target_ang = my_ang + advance
         # Distinct radial lanes across the 6-cell outer ring width: R-2.0, R-3.3, R-4.6, R-5.9, R-7.2!
         r_lane = R - 4.0 - (lane_idx % 5) * 1.1
         wx = world.center_x + r_lane * math.cos(target_ang)
