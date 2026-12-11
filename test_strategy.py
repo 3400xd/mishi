@@ -308,6 +308,58 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         chosen = brain._select_scout(world, turns_left=500, threats={})
         self.assertEqual(chosen, "s1")
 
+    def test_variant2_selects_two_divers_with_five_mice_and_one_with_four(self):
+        world = WorldState(round_id="r_v2")
+        world.update({
+            "roundId": "r_v2",
+            "turnNo": 30,
+            "size": [823, 823],
+            "mice": [
+                {"id": f"m{i}", "position": [790 + i, 411], "facing": "up", "hp": 100, "speed": 5}
+                for i in range(5)
+            ],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="adaptive")
+        scouts_5 = brain._select_scouts(world, turns_left=600, threats={})
+        self.assertEqual(len(scouts_5), 2)
+        self.assertEqual(len(set(scouts_5)), 2)
+
+        # With 4 mice on outer ring, only 1 diver so 3 hunters stay together
+        world.mice.pop("m4")
+        brain.scout_ids.clear()
+        brain.scout_id = None
+        scouts_4 = brain._select_scouts(world, turns_left=600, threats={})
+        self.assertEqual(len(scouts_4), 1)
+
+    def test_adaptive_hunter_kites_when_outnumbered_3v5_or_50hp(self):
+        world = WorldState(round_id="r_kite")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, 411] for x in range(795, 815)]
+        world.update({
+            "roundId": "r_kite",
+            "turnNo": 40,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "h1", "position": [805, 411], "facing": "left", "hp": 100, "speed": 5},
+                {"id": "h2", "position": [806, 411], "facing": "left", "hp": 100, "speed": 5},
+            ],
+            "enemy": [
+                {"id": f"e{i}", "teamId": "evil", "position": [798 + i, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0}
+                for i in range(4)
+            ],
+        }, 1000.0)
+        brain = SquadBrain(mode="adaptive")
+        from pathfinding import full_known_bfs
+        dist_idx, parent_idx = full_known_bfs(world, (805, 411), allow_spawn=False, avoid_balls=True, avoid_traps=True)
+        res = brain._plan_kite_retreat(world, world.mice["h1"], dist_idx, parent_idx, set())
+        self.assertIsNotNone(res)
+        self.assertEqual(res[2], "KITE_SAFE")
+        self.assertGreater(res[1][-1][0], 805)  # Retreats away from enemies to the right
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):

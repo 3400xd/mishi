@@ -69,7 +69,8 @@ class SquadBrain:
         self.blacklisted_goals: dict[tuple[int, int], int] = {}
         self.courier_ids: set[str] = set()
         self.scout_id: str | None = None
-        self.scout_wait_turns: int = 0
+        self.scout_ids: list[str] = []
+        self.scout_wait_turns: dict[str, int] = {}
         self.stuck_scouts: dict[str, int] = {}
         self.escort: Escort | None = None
         self.delivery_routes: dict[str, list[tuple[int, int]]] = {}
@@ -85,7 +86,8 @@ class SquadBrain:
         self.blacklisted_goals.clear()
         self.courier_ids.clear()
         self.scout_id = None
-        self.scout_wait_turns = 0
+        self.scout_ids.clear()
+        self.scout_wait_turns.clear()
         self.stuck_scouts.clear()
         self.escort = None
         self.delivery_routes.clear()
@@ -197,13 +199,15 @@ class SquadBrain:
         threats = self._assess_enemy_threats(world)
         if self.mode == "adaptive":
             self.courier_ids = self._select_couriers(world, turns_left, threats)
-            self.scout_id = self._select_scout(world, turns_left, threats)
+            self.scout_ids = self._select_scouts(world, turns_left, threats)
+            self.scout_id = self.scout_ids[0] if self.scout_ids else None
             self._evac_decisions.update((m.id, m.id in self.courier_ids) for m in all_stable)
+        scout_set = set(self.scout_ids)
         carriers = {m.id for m in all_stable if self._should_evacuate(world, m, turns_left)}
         if self.mode == "wolfpack":
             hunter_list = all_stable[:-1] if len(all_stable) == 5 and not world.exit_cells else all_stable
         else:
-            eligible = [m for m in all_stable if m.id not in carriers and m.id != self.scout_id]
+            eligible = [m for m in all_stable if m.id not in carriers and m.id not in scout_set]
             hunter_list = eligible[:-1] if self.mode == "hybrid" and len(eligible) == 5 and not world.exit_cells else eligible
 
         # Keep ALL 5 hunters together in ONE unified 5-lane abreast phalanx (CW = +1)!
@@ -237,7 +241,7 @@ class SquadBrain:
             if mid in commands:
                 continue
             threat_info = threats.get(mid)
-            exploring = mid == self.scout_id or mid in carriers
+            exploring = mid in scout_set or mid in carriers
             if m.cheese >= 1 and (m.hp <= 55 or (exploring and not m.cap and m.hp <= 75)):
                 danger_now = threat_info is not None and threat_info["max_dmg"] >= m.hp
                 if danger_now or m.hp <= 50 or (exploring and not m.cap and m.hp <= 75):
@@ -297,8 +301,7 @@ class SquadBrain:
 
         protected = carriers | set(commands)
         protected.update(m.id for m in world.mice.values() if m.coins >= 2)
-        if self.scout_id is not None:
-            protected.add(self.scout_id)
+        protected.update(scout_set)
         reserved_dash_ends.update(reserved_move_ends)
         dash_cmds = self._plan_dashes(world, threats, hunter_ids, reserved_dash_ends, protected)
         for mid, cmd in dash_cmds.items():
@@ -334,7 +337,7 @@ class SquadBrain:
             key=lambda m: (
                 0 if self._is_in_spawn(world, m) else 1,
                 0 if self._should_evacuate(world, m, turns_left) else 1,
-                0 if m.id == self.scout_id else 1,
+                0 if m.id in scout_set else 1,
                 0 if m.hp <= 60 else 1,
                 m.hp,
                 m.id,
@@ -384,44 +387,72 @@ class SquadBrain:
     def _is_in_spawn(self, world: WorldState, m: MouseState) -> bool:
         return not world.mouse_left_spawn.get(m.id, True)
 
-    def _select_scout(self, world: WorldState, turns_left: int,
-                      threats: dict[str, dict[str, Any]]) -> str | None:
+    def _select_scouts(self, world: WorldState, turns_left: int,
+                       threats: dict[str, dict[str, Any]]) -> list[str]:
+        """
+        Variant 2: 3 cautious hunters + 2 coordinated divers.
+        - Before exit is found: send up to 2 divers (leaving >= 3 hunters on outer ring).
+        - Preserve any diver already deep inside the maze (dist < radius - 25) even after
+          a hatch hit or squad losses so inward tunneling progress is never wasted!
+        - Once exit is mapped: at most 1 scout only if visible coins lie near center.
+        """
         if self.courier_ids or turns_left < 100:
-            return None
-        # Once the exit is mapped, the scout can collect visible coins nearby.
+            return []
         if world.exit_cells and not any(
             (item.kind == "coin" or (item.bag_contents or {}).get("coins", 0) > 0)
-            and world.dist_to_center(item.x, item.y) <= 35
+            and world.dist_to_center(item.x, item.y) <= 40
             for item in world.loot.values()
         ):
-            return None
-        current = world.mice.get(self.scout_id)
-        if current is not None:
-            if self.stuck_scouts.get(current.id, 0) > getattr(world, "turn_no", 0):
-                current = None
-            else:
-                radius = getattr(world, "radius_est", 0.0)
-                deep_inside = radius > 30.0 and world.dist_to_center(current.x, current.y) < radius - 25.0
-                if deep_inside:
-                    return current.id
-                if current.id not in threats and (current.hp > 75 or current.cap or current.cheese):
-                    return current.id
-        # A replacement scout still leaves at least three mice together.
-        if len(world.mice) < 4:
-            return None
-        candidates = [m for m in world.mice.values()
-                      if not self._is_in_spawn(world, m) and m.id not in threats
-                      and self.stuck_scouts.get(m.id, 0) <= world.turn_no
-                      and m.hp >= 75 and (m.hp > 75 or m.cap or m.cheese)
-                      and world.dist_to_center(m.x, m.y) * 1.8 / max(1, m.speed) + 50 < turns_left]
-        if not candidates:
-            return None
-        chosen_id = max(candidates, key=lambda m: (
-            bool(m.cap), m.coins, m.boots, m.hp, -world.dist_to_center(m.x, m.y), m.id,
-        )).id
-        if chosen_id != self.scout_id:
-            self.scout_wait_turns = 0
-        return chosen_id
+            return []
+
+        turn_no = getattr(world, "turn_no", 0)
+        radius = getattr(world, "radius_est", 0.0)
+        max_scouts = 1 if world.exit_cells else 2
+
+        # Keep eligible existing scouts (prioritizing those already deep inside the maze).
+        prev_order = list(self.scout_ids)
+        if self.scout_id and self.scout_id not in prev_order:
+            prev_order.insert(0, self.scout_id)
+
+        chosen: list[str] = []
+        for sid in prev_order:
+            if len(chosen) >= max_scouts:
+                break
+            cur = world.mice.get(sid)
+            if cur is None or self.stuck_scouts.get(sid, 0) > turn_no:
+                continue
+            deep_inside = radius > 30.0 and world.dist_to_center(cur.x, cur.y) < radius - 25.0
+            if deep_inside:
+                chosen.append(sid)
+            elif sid not in threats and (cur.hp > 75 or cur.cap or cur.cheese):
+                chosen.append(sid)
+
+        # Launch additional diver(s) while keeping at least 3 hunters together on the outer ring!
+        while len(chosen) < max_scouts and len(world.mice) - len(chosen) >= 4:
+            candidates = [
+                m for m in world.mice.values()
+                if m.id not in chosen
+                and not self._is_in_spawn(world, m)
+                and m.id not in threats
+                and self.stuck_scouts.get(m.id, 0) <= turn_no
+                and m.hp >= 75 and (m.hp > 75 or m.cap or m.cheese)
+                and world.dist_to_center(m.x, m.y) * 1.8 / max(1, m.speed) + 50 < turns_left
+            ]
+            if not candidates:
+                break
+            best = max(candidates, key=lambda m: (
+                bool(m.cap), bool(getattr(m, "belt", 0)), m.coins, getattr(m, "boots", 0),
+                m.hp, -world.dist_to_center(m.x, m.y), m.id,
+            ))
+            chosen.append(best.id)
+            self.scout_wait_turns.pop(best.id, None)
+
+        return chosen
+
+    def _select_scout(self, world: WorldState, turns_left: int,
+                      threats: dict[str, dict[str, Any]]) -> str | None:
+        scouts = self._select_scouts(world, turns_left, threats)
+        return scouts[0] if scouts else None
 
     def _select_couriers(self, world: WorldState, turns_left: int,
                          threats: dict[str, dict[str, Any]]) -> set[str]:
@@ -530,7 +561,7 @@ class SquadBrain:
         if self.mode == "adaptive":
             # Keep deep survivors: their revealed path can enable the next expedition.
             on_outer_ring = all(
-                world.dist_to_center(m.x, m.y) >= world.radius_est * 0.8
+                world.dist_to_center(m.x, m.y) >= world.radius_est * 0.85
                 for m in world.mice.values()
             )
             if on_outer_ring and penalty <= 4 and turns_left >= 150:
@@ -750,6 +781,8 @@ class SquadBrain:
                 )
                 if enemy_backup >= 2 and nearby_allies <= enemy_backup and m.armor == 0:
                     continue
+                if self.mode == "adaptive" and not safe_from_retaliation and nearby_allies < enemy_backup:
+                    continue
                 is_hunter = m.id in hunter_ids
 
                 take_opener = False
@@ -907,7 +940,7 @@ class SquadBrain:
         return 0.0
 
     def _adaptive_loot_value(self, mouse: MouseState, item: LootItem) -> float:
-        delivering = mouse.id == self.scout_id or mouse.id in self.courier_ids
+        delivering = mouse.id in self.scout_ids or mouse.id == self.scout_id or mouse.id in self.courier_ids
         coin_room = max(0, mouse.max_coins - mouse.coins)
         cheese_room = max(0, mouse.max_cheese - mouse.cheese)
         values = {
@@ -964,10 +997,20 @@ class SquadBrain:
             min_d = min(abs(h.x - e.x) + abs(h.y - e.y) for h in hs)
             if min_d > 48:
                 continue
+            enemy_cluster = sum(
+                1
+                for oe in world.enemies.values()
+                if abs(oe.x - e.x) + abs(oe.y - e.y) <= 15
+            )
+            outnumbered_pen = (
+                -140.0 if (self.mode == "adaptive" and enemy_cluster >= len(hs) + 2)
+                else (35.0 if (self.mode == "adaptive" and enemy_cluster <= len(hs)) else 0.0)
+            )
             score = (
                 (160.0 if e.hp <= 50 and e.armor == 0 else (95.0 if e.hp <= 80 else 50.0))
                 + 30.0 * e.boots
                 + 20.0 * e.coins
+                + outnumbered_pen
                 - avg_d * 2.2
                 - e.armor * 25.0
                 - e.immunity_turns * 35.0
@@ -1021,13 +1064,27 @@ class SquadBrain:
         parent_idx: dict[int, int],
         reserved_ends: set[tuple[int, int]],
     ) -> tuple[dict[str, Any], list[tuple[int, int]], str] | None:
-        if m.hp > 30 or m.armor > 0 or m.cheese > 0 or not world.enemies:
+        if not world.enemies or m.immunity_turns > 0:
             return None
         close_enemies = [
             e for e in world.enemies.values()
             if e.dash_cooldown <= 1 and abs(e.x - m.x) + abs(e.y - m.y) <= 13
         ]
         if not close_enemies:
+            return None
+
+        wounded_kite = (m.hp <= (50 if self.mode == "adaptive" else 30)) and m.armor == 0 and m.cheese == 0
+        outnumbered_kite = False
+        if self.mode == "adaptive" and not wounded_kite and len(close_enemies) >= 3:
+            local_allies = sum(
+                1
+                for om in world.mice.values()
+                if om.hp >= 40 and abs(om.x - m.x) + abs(om.y - m.y) <= 15
+            )
+            if len(close_enemies) >= local_allies + 2:
+                outnumbered_kite = True
+
+        if not wounded_kite and not outnumbered_kite:
             return None
 
         R = world.radius_est
@@ -1306,7 +1363,8 @@ class SquadBrain:
         claimed_frontiers: list[tuple[int, int]],
     ) -> tuple[dict[str, Any], list[tuple[int, int]], str]:
         in_spawn = self._is_in_spawn(world, m)
-        cautious = self.mode == "adaptive" and (m.id == self.scout_id or m.id in self.courier_ids)
+        is_scout = m.id in self.scout_ids or m.id == self.scout_id
+        cautious = self.mode == "adaptive" and (is_scout or m.id in self.courier_ids)
 
         dist_idx, parent_idx = full_known_bfs(
             world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=(cautious or m.cap == 0)
@@ -1392,6 +1450,12 @@ class SquadBrain:
                 continue
             if item.kind == "bag" and item.bag_contents is None and d > (35 if m.hp <= 50 else 22):
                 continue
+            if is_scout and not world.exit_cells:
+                # Don't let distant outer-ring loot pull a diving scout backwards!
+                urgent_cheese = item.kind == "cheese" and m.hp <= 75 and m.cheese < m.max_cheese
+                key_gear = item.kind in ("cap", "boots", "belt")
+                if d > m.speed * 2 and not (urgent_cheese and d <= 35) and not (key_gear and d <= 22):
+                    continue
             if d > (55 if (m.hp <= 55 and item.kind == "cheese") else (28 if is_hunter else 80)):
                 continue
             val = self._item_value_for_mouse(m, item, world)
@@ -1467,19 +1531,24 @@ class SquadBrain:
             if is_diver and min_reach_dc < R - 12.0 and dc > R - 10.0:
                 continue
             if cautious:
-                depth_val = (R - dc) * 8.0 + (45.0 if dc < my_dc - 3.0 else 0.0)
+                mid_ring_bonus = 35.0 if dc < R * 0.55 else 0.0
+                depth_val = (R - dc) * 8.0 + (45.0 if dc < my_dc - 3.0 else 0.0) + mid_ring_bonus
                 opening_bonus = 24.0 if unk_cnt >= 4 else (8.0 if unk_cnt >= 2 else -25.0)
                 sticky = 110.0 if (cur_goal is not None and fx == cur_goal[0] and fy == cur_goal[1]) else 0.0
                 dist_pen = d * 1.4
+                repel_radius = 45.0
+                repel_weight = 2.5
             else:
                 depth_val = (R - dc) * 12.0
                 opening_bonus = 24.0 if unk_cnt >= 4 else (8.0 if unk_cnt >= 2 else -25.0)
                 sticky = 70.0 if (cur_goal is not None and fx == cur_goal[0] and fy == cur_goal[1]) else 0.0
                 dist_pen = float(d)
+                repel_radius = 18.0
+                repel_weight = 3.0
             repel = sum(
-                (18.0 - math.hypot(fx - cfx, fy - cfy)) * 3.0
+                (repel_radius - math.hypot(fx - cfx, fy - cfy)) * repel_weight
                 for cfx, cfy in claimed_frontiers
-                if math.hypot(fx - cfx, fy - cfy) < 18.0
+                if math.hypot(fx - cfx, fy - cfy) < repel_radius
             )
             revisit = min(40, world.visited[fy * STRIDE + fx] * 2) if cautious else 0
             score = depth_val + opening_bonus + sticky - dist_pen - repel - revisit
@@ -1493,8 +1562,8 @@ class SquadBrain:
             full_path = reconstruct_idx_path(parent_idx, m.pos, best_fr)
             step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
             if step_path:
-                if m.id == self.scout_id:
-                    self.scout_wait_turns = 0
+                if is_scout:
+                    self.scout_wait_turns.pop(m.id, None)
                 return (
                     {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
                     step_path,
@@ -1508,12 +1577,15 @@ class SquadBrain:
                 if direction != m.facing and world.in_bounds(x, y) and world.cell_type(x, y) == UNKNOWN:
                     return {"id": m.id, "facing": direction}, [], "SCOUT_LOOK"
             # If trapped in a sealed pocket with no reachable frontiers, release scout role so another mouse explores.
-            if m.id == self.scout_id:
-                self.scout_wait_turns += 1
-                if self.scout_wait_turns >= 2:
+            if is_scout:
+                waits = self.scout_wait_turns.get(m.id, 0) + 1
+                self.scout_wait_turns[m.id] = waits
+                if waits >= 2:
                     self.stuck_scouts[m.id] = world.turn_no + 30
-                    self.scout_id = None
-                    self.scout_wait_turns = 0
+                    if m.id in self.scout_ids:
+                        self.scout_ids.remove(m.id)
+                    self.scout_id = self.scout_ids[0] if self.scout_ids else None
+                    self.scout_wait_turns.pop(m.id, None)
         return {"id": m.id}, [], "WAIT"
 
     def _center_probe(

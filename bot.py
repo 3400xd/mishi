@@ -246,7 +246,8 @@ def main() -> None:
                 round_log.write(orjson.dumps({
                     "event": "turn", "turnNo": tno, "turnsLeftEstimate": turns_left,
                     "scoreEstimate": world.estimated_score, "exitCells": sorted(world.exit_cells),
-                    "scoutId": brain.scout_id, "courierIds": sorted(brain.courier_ids),
+                    "scoutId": brain.scout_id, "scoutIds": list(brain.scout_ids),
+                    "courierIds": sorted(brain.courier_ids),
                     "escortId": brain.escort.guard.id if brain.escort else None,
                     "escortedCourierId": brain.escort.courier.id if brain.escort else None,
                     "roles": {mid: brain.mouse_roles.get(mid) for mid in world.mice},
