@@ -1007,6 +1007,39 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         self.assertEqual(cmd["mice"][0].get("target"), "e1")
         self.assertEqual(len(cmd["mice"][0]["path"]), 12)  # 11 travel steps + enemy cell!
 
+    def test_v31_rejoin_ring_escapes_u_shaped_dead_end_pocket(self):
+        world = WorldState(round_id="r_v31_pocket")
+        world.arena_size = (221, 221)
+        world.center_x, world.center_y, world.radius_est = 110.0, 110.0, 110.5
+        # U-shaped pocket: mouse at (110, 24) [dc=86]; dead-end tip at (110, 22) [dc=88];
+        # true escape goes INWARD to y=28 [dc=82], right to x=116, then OUTWARD to (116, 8) [dc=102.2]!
+        cells = (
+            [[110, y] for y in range(22, 29)]
+            + [[x, 28] for x in range(110, 117)]
+            + [[116, y] for y in range(8, 29)]
+        )
+        world.update({
+            "roundId": "r_v31_pocket",
+            "turnNo": 50,
+            "size": [221, 221],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [110, 24], "facing": "up", "hp": 100, "speed": 8, "dashCooldown": 0},
+                {"id": "w1", "position": [116, 10], "facing": "right", "hp": 100, "speed": 8, "dashCooldown": 0},
+                {"id": "w2", "position": [116, 11], "facing": "right", "hp": 100, "speed": 8, "dashCooldown": 0},
+            ],
+            "enemy": [],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        cmd = brain.decide(world, 1000.0)
+        self.assertEqual(brain.mouse_roles["w0"], "REJOIN_RING")
+        # Must route AROUND the U-turn toward the true outer ring (x > 110), NOT stop at dead-end (110, 22)!
+        w0_cmd = next(mc for mc in cmd["mice"] if mc["id"] == "w0")
+        end_pos = w0_cmd["path"][-1]
+        self.assertGreater(end_pos[0], 110)
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):

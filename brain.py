@@ -666,8 +666,8 @@ class SquadBrain:
             if on_outer_ring and penalty <= 4 and turns_left >= 150:
                 return True
         # In wolfpack mode, aggressively recall crippled 1-2 mouse remnants so we don't waste
-        # 30-60 turns fighting 1v5/1v7 or 2v5/2v7! Scales penalty cap cleanly for 5-7 mouse squads.
-        max_wp_pen = 7 if (world.expedition_lost + n) >= 6 else 5
+        # 30-60 turns fighting 1v5/1v7 or 2v5/2v7! Scales penalty cap up to 10 for 200+ score 7-mouse rounds.
+        max_wp_pen = 10 if (world.expedition_lost + n) >= 6 else 5
         if self.mode == "wolfpack" and n <= 2 and penalty <= max_wp_pen:
             free_kill_here = any(
                 e.hp <= 50 and e.armor == 0 and e.immunity_turns == 0
@@ -1692,6 +1692,69 @@ class SquadBrain:
                             step_path,
                             "PACK_CHASE",
                         )
+
+        # 1.5) Bulletproof outer-ring escape if pushed/teleported into an inner maze corridor!
+        # Always route via shortest full-graph BFS to a TRUE outer-ring cell (dc >= R - 12.0)
+        # instead of getting trapped in a local-max dead-end pocket (fixed Map 20 400-turn stall!).
+        my_dc_now = world.dist_to_center(m.x, m.y)
+        ring_rejoin_thresh = R - 16.0 if R <= 180.0 else R - 20.0
+        ring_goal_min_dc = R - 11.0 if R <= 180.0 else R - 14.0
+        if my_dc_now < ring_rejoin_thresh:
+            best_ring_cell: tuple[int, int] | None = None
+            best_ring_d = 10**9
+            for idx, d in dist_idx.items():
+                if d == 0 or d > 260:
+                    continue
+                px, py = idx % STRIDE, idx // STRIDE
+                if (px, py) in reserved_ends:
+                    continue
+                if world.dist_to_center(px, py) >= ring_goal_min_dc:
+                    if d < best_ring_d:
+                        best_ring_d = d
+                        best_ring_cell = (px, py)
+            if best_ring_cell is not None:
+                full_path = reconstruct_idx_path(parent_idx, m.pos, best_ring_cell)
+                step_path = self._finalize_nonblocking_path(
+                    world, m, full_path, dist_idx, parent_idx, reserved_ends, lane_idx
+                )
+                if step_path:
+                    self.mouse_goals[m.id] = best_ring_cell
+                    return (
+                        {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                        step_path,
+                        "REJOIN_RING",
+                    )
+            # If no known outer-ring cell is connected yet (e.g. teleported into unseen inner room),
+            # explore the nearest UNKNOWN frontier cell (preferring outward dc) to break out!
+            best_brk: tuple[int, int] | None = None
+            best_brk_sc = -1e18
+            grid_arr = world.grid
+            for idx, d in dist_idx.items():
+                if d == 0 or d > 120:
+                    continue
+                px, py = idx % STRIDE, idx // STRIDE
+                if not (2 <= px < GRID_SIZE - 2 and 2 <= py < GRID_SIZE - 2) or (px, py) in reserved_ends:
+                    continue
+                if (
+                    grid_arr[idx + 1] == UNKNOWN
+                    or grid_arr[idx - 1] == UNKNOWN
+                    or grid_arr[idx + STRIDE] == UNKNOWN
+                    or grid_arr[idx - STRIDE] == UNKNOWN
+                ):
+                    sc_b = world.dist_to_center(px, py) * 2.0 - d * 1.5
+                    if sc_b > best_brk_sc:
+                        best_brk_sc = sc_b
+                        best_brk = (px, py)
+            if best_brk is not None:
+                full_path = reconstruct_idx_path(parent_idx, m.pos, best_brk)
+                step_path = self._finalize_turn_path(world, m, full_path, reserved_ends, stop_for_loot=True)
+                if step_path:
+                    self.mouse_goals[m.id] = best_brk
+                    return (
+                        {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                        step_path,
+                        "REJOIN_RING",
+                    )
 
         # 2) Full-Speed Abreast Wing Patrol — GUARANTEED angular progress around the outer ring!
         # Evaluate reachable 1..m.speed end cells directly by angular advance along wing_dir

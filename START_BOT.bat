@@ -1,8 +1,8 @@
 @echo off
-title DatsEscape Championship Bot (sthudel - wolfpack v22)
+title DatsEscape Championship Bot (sthudel - wolfpack v31)
 cd /d C:\DatsEscape
 echo ============================================================
-echo   DatsEscape Championship Bot - Team sthudel (wolfpack v22)
+echo   DatsEscape Championship Bot - Team sthudel (wolfpack v31)
 echo   Mode: auto (plays test, auto-switches to PROD finals!)
 echo   Live Radar: http://127.0.0.1:8765
 echo ============================================================
