@@ -885,6 +885,24 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         # w0, w1, w2 claim 3 distinct sides on e1, so w3 overflows onto e2 (y >= 419)!
         self.assertGreaterEqual(brain.mouse_goals["w3"][1], 419)
 
+    def test_v27_radius_est_auto_calibrates_for_thick_live_arena_border(self):
+        world = WorldState(round_id="r_v27_rad")
+        # Live 823x823 arena has ~15-cell wall border (walkable cells max out around R=396, not 411.5!)
+        cells = [[x, y] for x in range(795, 808) for y in range(405, 415)]  # 130 cells, max x=807 -> dc=396.0
+        world.update({
+            "roundId": "r_v27_rad",
+            "turnNo": 3,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [802, 411], "facing": "down", "hp": 100, "speed": 5, "immunityTurns": 3},
+            ],
+            "enemy": [],
+        }, 1000.0)
+        # Must auto-calibrate down from 411.5 to ~396.0 (within 1 cell of actual outer walkable rim)!
+        self.assertLess(world.radius_est, 398.0)
+        self.assertGreater(world.radius_est, 395.0)
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):

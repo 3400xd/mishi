@@ -1683,6 +1683,8 @@ class SquadBrain:
         enemy_positions = {oe.pos for oe in world.enemies.values()}
 
         # Pick best 1..m.speed end cell that maximizes true angular progress along `eff_dir`!
+        hist = self.mouse_pos_hist.get(m.id) or []
+        prev2_pos = hist[-2] if len(hist) >= 2 else None
         best_step_end: tuple[int, int] | None = None
         best_step_sc = -1e18
         for idx, d in dist_idx.items():
@@ -1701,7 +1703,8 @@ class SquadBrain:
             # Soft cohesion brake if mouse is already 10..18 cells ahead of pack anchor
             p_ahead = -(((anchor_ang - p_ang + math.pi) % (2.0 * math.pi) - math.pi) * wing_dir * R)
             cohesion_pen = max(0.0, p_ahead - 11.0) * 3.5 if eff_dir == wing_dir else 0.0
-            sc = ang_prog * 5.0 - lane_err * 1.4 + d * 0.8 - math.hypot(px - wx, py - wy) * 0.5 - cohesion_pen
+            osc_pen = -14.0 if (prev2_pos is not None and (px, py) == prev2_pos) else 0.0
+            sc = ang_prog * 5.0 - lane_err * 1.4 + d * 0.8 - math.hypot(px - wx, py - wy) * 0.5 - cohesion_pen + osc_pen
             if sc > best_step_sc:
                 best_step_sc = sc
                 best_step_end = (px, py)
@@ -1750,13 +1753,19 @@ class SquadBrain:
             step_path = self._finalize_nonblocking_path(
                 world, m, full_path, dist_idx, parent_idx, reserved_ends, lane_idx
             )
-            if step_path:
-                self.mouse_goals[m.id] = best_wp
-                return (
-                    {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
-                    step_path,
-                    "WING_ALPHA" if wing_dir > 0 else "WING_BETA",
-                )
+            # Hysteresis guard: never let WING_ALPHA's multi-turn waypoint step back inside R - 26.0
+            # where REJOIN_RING would immediately yank it backwards into a 2-turn ping-pong loop!
+            if step_path and (
+                world.dist_to_center(*step_path[-1]) >= R - 26.0
+                or world.dist_to_center(m.x, m.y) < R - 26.0
+            ):
+                if prev2_pos is None or step_path[-1] != prev2_pos:
+                    self.mouse_goals[m.id] = best_wp
+                    return (
+                        {"id": m.id, "path": [[p[0], p[1]] for p in step_path]},
+                        step_path,
+                        "WING_ALPHA" if wing_dir > 0 else "WING_BETA",
+                    )
 
         # Still facing UNKNOWN edge of the ring -> turn toward tangent (wx, wy) to reveal ahead!
         tdx = wx - m.x
@@ -1769,7 +1778,7 @@ class SquadBrain:
         # don't pile into the same cell and trigger a 5-way collision cascade!
         best_out: tuple[int, int] | None = None
         best_out_sc = -1e18
-        r_target = R - 4.0 - (lane_idx % 5) * 1.1
+        r_target = R - 5.5 - (lane_idx % 5) * 0.8
         for idx, d in dist_idx.items():
             if d == 0 or d > 85:
                 continue
@@ -1777,7 +1786,8 @@ class SquadBrain:
             if (px, py) in reserved_ends:
                 continue
             dc = world.dist_to_center(px, py)
-            sc = dc * 2.0 - abs(dc - r_target) * 1.5 - d * 0.25
+            osc_pen = -16.0 if (prev2_pos is not None and (px, py) == prev2_pos) else 0.0
+            sc = dc * 2.0 - abs(dc - r_target) * 1.5 - d * 0.25 + osc_pen
             if sc > best_out_sc:
                 best_out_sc = sc
                 best_out = (px, py)

@@ -183,6 +183,7 @@ class WorldState:
         self.radius_est: float = 443.0
         self.center_confidence: float = 0.0
         self.arena_size: tuple[int, int] | None = None
+        self.observed_outer_r: float = 0.0
         self._outer_points: list[tuple[int, int]] = []
         self._last_circle_fit_cells: int = 0
         self.min_x: int = GRID_SIZE
@@ -411,6 +412,17 @@ class WorldState:
             cx, cy = int(c[0]), int(c[1])
             self.visible_cells.add((cx, cy))
             self._set_cell(cx, cy, CELL)
+            if self.arena_size is not None and (cx, cy) not in self.spawn_cells and (cx, cy) not in self.own_spawn_cells:
+                r_c = math.hypot(cx - self.center_x, cy - self.center_y)
+                if r_c > self.observed_outer_r:
+                    self.observed_outer_r = r_c
+        if self.arena_size is not None and len(self.known_cells) >= 80 and self.observed_outer_r > 0.0:
+            min_half = min(self.arena_size) / 2.0
+            # Live arenas often have a 10-20 cell outer wall border inside `size`!
+            # Calibrate radius_est to observed_outer_r + 1.5 when border >= 6 cells so
+            # highway lanes (R-5..R-8.2), loot (R-18), and combat cutoffs (R-26) stay exact!
+            if 6.0 <= (min_half - self.observed_outer_r) <= 32.0:
+                self.radius_est = self.observed_outer_r + 1.5
         for w in data.get("walls") or []:
             wx, wy = int(w[0]), int(w[1])
             self._set_cell(wx, wy, WALL)
