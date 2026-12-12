@@ -32,7 +32,7 @@ def check_prod_active(prod_api: RateLimitedAPI) -> tuple[bool, str]:
             return True, str(r.get("name", "prod-active"))
         if st in ("pending", "scheduled", "upcoming") and r.get("startAt"):
             dt = prod_api.parse_iso_utc(r["startAt"]) - now_srv
-            if 0 <= dt <= 12.0:
+            if 0 <= dt <= 15.0:
                 return True, str(r.get("name", "prod-starting"))
     return False, ""
 
@@ -132,9 +132,9 @@ def main() -> None:
         while True:
             now_mono = time.monotonic()
 
-            # Auto-switch from TEST -> PROD the instant finals go live!
+            # Auto-switch from TEST -> PROD the instant finals go live (poll every 8s with 15s pre-start window)!
             if auto_mode and current_env == "test" and prod_watch_api is not None:
-                if now_mono - last_prod_watch > 25.0:
+                if now_mono - last_prod_watch > 8.0:
                     last_prod_watch = now_mono
                     is_prod_live, prod_rname = check_prod_active(prod_watch_api)
                     if is_prod_live:
@@ -147,6 +147,7 @@ def main() -> None:
                         api = prod_watch_api
                         prod_watch_api = None
                         current_env = "prod"
+                        world.round_end_ts = None
                         last_round_id = ""
                         last_turn_acted = -1
                         last_schedule_check = 0.0
@@ -208,8 +209,9 @@ def main() -> None:
             t_think0 = time.monotonic()
             now_ts = time.time()
             world.update(arena, now_ts)
-            validate_or_purge(world)
-            try_match_and_load(world, map_dir)
+            if current_env != "prod":
+                validate_or_purge(world)
+                try_match_and_load(world, map_dir)
 
             payload = brain.decide(world, now_ts)
             think_ms = (time.monotonic() - t_think0) * 1000.0
