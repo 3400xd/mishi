@@ -996,7 +996,7 @@ class SquadBrain:
                 enemy_facing_away = (m.x - e.x) * efx + (m.y - e.y) * efy < 0
                 safe_from_retaliation = (m.id not in threats) and (e.dash_cooldown > 0 or enemy_facing_away)
                 if not doomed_last_stand:
-                    if m.coins >= 4 and self.mode == "wolfpack":
+                    if m.coins >= 4 and self.mode == "wolfpack" and world.exit_cells:
                         continue
                     if self.mode == "adaptive":
                         if not safe_from_retaliation and (m.hp < 70 or nearby_allies < 2):
@@ -1428,7 +1428,8 @@ class SquadBrain:
                         face_bonus = -6.0  # avoid exposing 50-dmg back!
                     elif end_facing == OPPOSITE_DIR.get(closest_e.facing):
                         face_bonus = 4.0   # face enemy (20-dmg front!)
-                sc = min_ed * 3.0 + (nd + 1) * 0.5 + face_bonus - rally_dist * 0.65
+                rim_pen = -5.0 if world.dist_to_center(px, py) > R - 3.5 else 0.0
+                sc = min_ed * 3.0 + (nd + 1) * 0.5 + face_bonus + rim_pen - rally_dist * 0.65
                 if sc > best_sc:
                     best_sc = sc
                     best_pos = (px, py)

@@ -903,6 +903,34 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         self.assertLess(world.radius_est, 398.0)
         self.assertGreater(world.radius_est, 395.0)
 
+    def test_v28_wolfpack_full_coin_mouse_still_dashes_when_exit_unknown(self):
+        world = WorldState(round_id="r_v28_coins")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 396.5
+        cells = [[x, 411] for x in range(795, 810)]
+        world.update({
+            "roundId": "r_v28_coins",
+            "turnNo": 50,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [800, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0,
+                 "pocket": {"coins": 5, "cheese": 0}},
+                {"id": "w1", "position": [798, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 2},
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "t1", "position": [804, 411], "facing": "right", "hp": 100, "speed": 5,
+                 "dashCooldown": 2, "seenBy": ["w0", "w1"]},
+            ],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        cmd = brain.decide(world, 1000.0)
+        # Without known exit, 5 undeliverable coins MUST NOT disable Pass 2 dashes!
+        w0_cmd = next(mc for mc in cmd["mice"] if mc["id"] == "w0")
+        self.assertEqual(w0_cmd.get("target"), "e1")
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):

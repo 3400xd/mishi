@@ -422,7 +422,7 @@ class WorldState:
             # Calibrate radius_est to observed_outer_r + 1.5 when border >= 6 cells so
             # highway lanes (R-5..R-8.2), loot (R-18), and combat cutoffs (R-26) stay exact!
             if 6.0 <= (min_half - self.observed_outer_r) <= 32.0:
-                self.radius_est = self.observed_outer_r + 1.5
+                self.radius_est = self.observed_outer_r
         for w in data.get("walls") or []:
             wx, wy = int(w[0]), int(w[1])
             self._set_cell(wx, wy, WALL)
