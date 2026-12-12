@@ -247,8 +247,8 @@ class SquadBrain:
             self.empty_patrol_turns += 1
             if (
                 self.mode == "wolfpack"
-                and self.empty_patrol_turns >= 45
-                and world.turn_no - self.last_dir_flip_turn >= 60
+                and self.empty_patrol_turns >= 24
+                and world.turn_no - self.last_dir_flip_turn >= 35
             ):
                 self.patrol_dir = -self.patrol_dir
                 self.empty_patrol_turns = 0
@@ -652,20 +652,25 @@ class SquadBrain:
             ) if radius > 30.0 else True
             if on_outer_ring and penalty <= 4 and turns_left >= 150:
                 return True
-        # In wolfpack mode, recall 1 lone survivor only when wounded or alone with no enemies nearby
-        # (never throw away a full-HP/geared survivor mid-fight, and avoid unnecessary recall penalties!).
-        if self.mode == "wolfpack" and n <= 2 and penalty <= 4:
+        # In wolfpack mode, aggressively recall crippled 1-2 mouse remnants so we don't waste
+        # 30-60 turns fighting 1v5 or 2v5 at 25-45% firepower! Recall penalty is only 1-2 pts.
+        if self.mode == "wolfpack" and n <= 2 and penalty <= 5:
             free_kill_here = any(
-                e.hp <= 50 and e.immunity_turns == 0 and any(m.dash_cooldown == 0 and m.id in e.seen_by for m in world.mice.values())
+                e.hp <= 50 and e.armor == 0 and e.immunity_turns == 0
+                and any(m.dash_cooldown == 0 and m.id in e.seen_by for m in world.mice.values())
                 for e in world.enemies.values()
             )
-            lone_wasted = (n == 1) and (
-                not world.enemies or any(m.hp <= 60 and m.armor == 0 and m.cheese == 0 for m in world.mice.values())
-            )
-            crippled_pair = (n == 2) and (
-                sum(m.hp for m in world.mice.values()) <= 50
-                and all(m.cheese == 0 and m.armor == 0 for m in world.mice.values())
-            )
+            ms_list = list(world.mice.values())
+            lone_wasted = (n == 1) and not free_kill_here
+            if n == 2:
+                pair_spread = abs(ms_list[0].x - ms_list[1].x) + abs(ms_list[0].y - ms_list[1].y)
+                crippled_pair = (
+                    (sum(m.hp for m in ms_list) <= 110 and all(m.cheese == 0 and m.armor == 0 for m in ms_list))
+                    or (self.empty_patrol_turns >= 10)
+                    or (pair_spread >= 22)
+                )
+            else:
+                crippled_pair = False
             if (lone_wasted or crippled_pair) and not free_kill_here:
                 return True
         healthy = sum(1 for m in world.mice.values() if m.hp >= 50 or m.cheese > 0)
@@ -917,7 +922,7 @@ class SquadBrain:
                 reserved_dash_ends.add(o.stop_cell)
             killed_enemies.add(e.id)
 
-        # PASS 2: SAFE HIGH-DAMAGE WOLF-PACK OPENERS WITH REMAINING MICE
+        # PASS 2: SAFE HIGH-DAMAGE WOLF-PACK OPENERS & MULTI-MOUSE FOCUS-FIRE COMBOS
         for e in sorted_enemies:
             if e.id in killed_enemies:
                 continue
@@ -932,6 +937,14 @@ class SquadBrain:
                 and om.hp >= 40
                 and abs(om.x - e.x) + abs(om.y - e.y) <= 18
             )
+            # Count how many distinct-stop allies can simultaneously combo-strike this enemy!
+            combo_size = sum(
+                1
+                for co in chosen
+                if co.mouse_id not in used_mice and co.stop_cell not in reserved_dash_ends
+                and (not co.boost or (world.mice[co.mouse_id].cheese >= 2 and world.mice[co.mouse_id].hp >= 75))
+                and world.mice[co.mouse_id].immunity_turns < 2
+            )
             for o in chosen:
                 if o.mouse_id in used_mice or o.stop_cell in reserved_dash_ends:
                     continue
@@ -945,7 +958,14 @@ class SquadBrain:
                     and m.immunity_turns == 0
                     and (threat["front_dmg"] >= m.hp or (m.hp <= 30 and threat.get("visible_max_dmg", 0) >= m.hp))
                 )
-                if not doomed_last_stand and (o.boost or m.immunity_turns >= 2):
+                allow_spare_boost = (
+                    self.mode == "wolfpack"
+                    and o.boost
+                    and m.cheese >= 2
+                    and m.hp >= 75
+                    and (o.raw_damage >= 50 or combo_size >= 2)
+                )
+                if not doomed_last_stand and ((o.boost and not allow_spare_boost) or m.immunity_turns >= 2):
                     continue
                 efx, efy = DIRS.get(e.facing, (0, 0))
                 enemy_facing_away = (m.x - e.x) * efx + (m.y - e.y) * efy < 0
@@ -984,6 +1004,13 @@ class SquadBrain:
                 elif o.raw_damage >= 50:
                     take_opener = True
                 elif is_hunter and o.raw_damage >= 30 and (nearby_allies >= 1 or enemy_facing_away or e.dash_cooldown > 0 or self.mode == "wolfpack"):
+                    take_opener = True
+                elif is_hunter and self.mode == "wolfpack" and (
+                    combo_size >= 2
+                    or (e.hp <= 50 and e.armor == 0)
+                    or (e.armor > 0 and safe_from_retaliation)
+                ):
+                    # Focus-fire 20-dmg frontal combo or armor strip so allies' 50/30 hits land & secure kills!
                     take_opener = True
                 elif is_hunter and safe_from_retaliation and nearby_allies >= 2 and e.hp <= 40 and not e.armor:
                     take_opener = True
@@ -1460,7 +1487,7 @@ class SquadBrain:
                         md_now = abs(target_e.x - px) + abs(target_e.y - py)
                         cd_spacing = (
                             self.mode == "wolfpack"
-                            and m.dash_cooldown > 0
+                            and m.dash_cooldown >= 2
                             and m.armor == 0
                             and m.immunity_turns == 0
                             and target_e.dash_cooldown == 0
@@ -1468,6 +1495,9 @@ class SquadBrain:
                         if cd_spacing:
                             safe_r = 11.0 if target_e.boots > 0 else 9.5
                             dist_score = -abs(md_pred - safe_r) * 9.0 + min(md_now, safe_r + 1.0) * 3.0
+                        elif self.mode == "wolfpack" and m.dash_cooldown == 1 and m.hp < 60 and m.armor == 0 and target_e.dash_cooldown == 0:
+                            safe_r = 9.0 if target_e.boots > 0 else 7.5
+                            dist_score = -abs(md_pred - safe_r) * 8.0 + min(md_now, safe_r + 1.0) * 2.5
                         else:
                             dist_score = -abs(md_pred - 3.5) * 8.0 - md_now * 2.0
 
@@ -1489,23 +1519,28 @@ class SquadBrain:
                             end_facing = DELTA_TO_DIR.get((px - nx, py - ny), m.facing)
                             fdx, fdy = DIRS[end_facing]
 
-                            # 180-deg forward vision & dash alignment bonus!
+                            # 180-deg forward vision & next-turn dash geometry!
                             in_cone = ((pred_x - px) * fdx + (pred_y - py) * fdy) >= 0
-                            cone_bonus = 35.0 if in_cone else -40.0
+                            cone_bonus = 35.0 if in_cone else -45.0
+                            next_pre_x, next_pre_y = pred_x - fdx, pred_y - fdy
+                            in_next_dash_range = in_cone and (
+                                abs(px - next_pre_x) + abs(py - next_pre_y) <= m.max_dash_range
+                            )
 
                             # 4-SIDED PINCER ALIGNMENT!
-                            # Spread squad across back (50 dmg) + left flank (30) + right flank (30) = 110 HP 1-turn kill!
+                            # Strongly spread squad across distinct sides (back 50 + left 30 + right 30 + front 20)
+                            # with verified dash reach to `pre` so 2-4 mice execute 100-HP targets in 1 turn!
                             if end_facing not in taken_facings:
                                 if end_facing == target_e.facing:
-                                    strike_bonus = 55.0
+                                    strike_bonus = 82.0 if in_next_dash_range else 52.0
                                 elif end_facing in (p1_dir, p2_dir):
-                                    strike_bonus = 42.0
+                                    strike_bonus = 70.0 if in_next_dash_range else 42.0
                                 else:
-                                    strike_bonus = 18.0
+                                    strike_bonus = 36.0 if in_next_dash_range else 18.0
                             else:
-                                strike_bonus = -25.0
+                                strike_bonus = -42.0
 
-                            behind_bonus = (32.0 if end_facing == target_e.facing else 20.0) if behind_enemy else 0.0
+                            behind_bonus = (24.0 if end_facing == target_e.facing else 12.0) if behind_enemy else 0.0
 
                             # Penalty for exposing our BACK (50-dmg backstab!) to any armed enemy in dash range!
                             back_exposed = False
@@ -1567,13 +1602,16 @@ class SquadBrain:
         my_ang = math.atan2(m.y - world.center_y, m.x - world.center_x)
         anchor_ang = math.atan2(pack_anchor[1] - world.center_y, pack_anchor[0] - world.center_x)
         diff = (anchor_ang - my_ang + math.pi) % (2.0 * math.pi) - math.pi
-        if diff * wing_dir < -0.14:
+        # Arc-length distance (in cells) this mouse is AHEAD of the pack anchor along wing_dir!
+        # Previously 0.14 rad allowed front runners to stretch 50+ cells ahead on R=375!
+        arc_ahead = -diff * wing_dir * R
+        if arc_ahead > 18.0:
             eff_dir = -wing_dir
         else:
             eff_dir = wing_dir
         # Safe mid-highway lanes (R-5.0 .. R-8.2): always clear of R-2..3 spawn pockets!
         r_lane = R - 5.0 - (lane_idx % 5) * 0.8
-        advance = 0.16 * eff_dir
+        advance = (0.04 if 10.0 < arc_ahead <= 18.0 else 0.16) * eff_dir
         target_ang = my_ang + advance
         wx = world.center_x + r_lane * math.cos(target_ang)
         wy = world.center_y + r_lane * math.sin(target_ang)
@@ -1595,8 +1633,10 @@ class SquadBrain:
             d_ang = (p_ang - my_ang + math.pi) % (2.0 * math.pi) - math.pi
             ang_prog = d_ang * eff_dir * R  # arc-length progress in cells!
             lane_err = abs(dc - r_lane)
-            # Check if stepping toward wx, wy
-            sc = ang_prog * 5.0 - lane_err * 1.4 + d * 0.8 - math.hypot(px - wx, py - wy) * 0.5
+            # Soft cohesion brake if mouse is already 10..18 cells ahead of pack anchor
+            p_ahead = -(((anchor_ang - p_ang + math.pi) % (2.0 * math.pi) - math.pi) * wing_dir * R)
+            cohesion_pen = max(0.0, p_ahead - 11.0) * 3.5 if eff_dir == wing_dir else 0.0
+            sc = ang_prog * 5.0 - lane_err * 1.4 + d * 0.8 - math.hypot(px - wx, py - wy) * 0.5 - cohesion_pen
             if sc > best_step_sc:
                 best_step_sc = sc
                 best_step_end = (px, py)

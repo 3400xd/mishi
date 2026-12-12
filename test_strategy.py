@@ -765,6 +765,66 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         brain.decide(world, 1001.5)
         self.assertNotEqual(brain.mouse_roles.get("w0"), "DEFEND_TURN")
 
+    def test_wolfpack_v25_pass2_frontal_combo_and_armor_strip(self):
+        world = WorldState(round_id="r_v25_combo")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, y] for x in range(795, 815) for y in range(405, 418)]
+        world.update({
+            "roundId": "r_v25_combo",
+            "turnNo": 50,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                # w0 behind armored enemy -> 50 dmg backstab
+                {"id": "w0", "position": [802, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+                # w1 in front of armored enemy -> 20 dmg frontal strike (strips armor + adds combo dmg!)
+                {"id": "w1", "position": [808, 411], "facing": "left", "hp": 100, "speed": 5, "dashCooldown": 0},
+                {"id": "w2", "position": [802, 415], "facing": "up", "hp": 100, "speed": 5, "dashCooldown": 2},
+                {"id": "w3", "position": [808, 415], "facing": "up", "hp": 100, "speed": 5, "dashCooldown": 2},
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "t1", "position": [805, 411], "facing": "right", "hp": 100, "speed": 5,
+                 "dashCooldown": 2, "equipment": {"armor": 1}, "seenBy": ["w0", "w1", "w2", "w3"]},
+            ],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        cmd = brain.decide(world, 1000.0)
+        dashers = {mc["id"] for mc in cmd["mice"] if mc.get("target") == "e1"}
+        self.assertEqual(dashers, {"w0", "w1"})
+
+    def test_wolfpack_v25_recalls_lone_survivor_unless_free_kill(self):
+        world = WorldState(round_id="r_v25_rec")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, 411] for x in range(795, 815)]
+        # Lone 100-HP mouse with full-HP enemy nearby -> MUST recall immediately for fresh 5-pack!
+        world.update({
+            "roundId": "r_v25_rec",
+            "turnNo": 100,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [802, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "t1", "position": [806, 411], "facing": "left", "hp": 100, "speed": 5,
+                 "seenBy": ["w0"]},
+            ],
+        }, 1000.0)
+        world.mouse_left_spawn["w0"] = True
+        brain = SquadBrain(mode="wolfpack")
+        cmd = brain.decide(world, 1000.0)
+        self.assertTrue(cmd.get("recall"))
+
+        # Same lone mouse with a 30-HP free kill right in front -> grab the kill first, don't recall yet!
+        world.enemies["e1"].hp = 30
+        cmd2 = brain.decide(world, 1001.5)
+        self.assertFalse(cmd2.get("recall"))
+        self.assertEqual(cmd2["mice"][0].get("target"), "e1")
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):
