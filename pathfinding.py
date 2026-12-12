@@ -18,6 +18,7 @@ def full_known_bfs(
     avoid_traps: bool = True,
     max_nodes: int = 35000,
     max_steps: int | None = None,
+    step_speed: int = 5,
 ) -> tuple[dict[int, int], dict[int, int]]:
     """
     Ultra-fast integer-packed BFS over the ENTIRE known walkable maze graph!
@@ -46,6 +47,8 @@ def full_known_bfs(
             for (tx, ty), t in world.known_traps.items()
         }
 
+    ball_turn_steps = max(8, step_speed + 2)
+    eff_speed = max(1, step_speed)
     dist: dict[int, int] = {start_idx: 0}
     parent: dict[int, int] = {}
     q: deque[int] = deque([start_idx])
@@ -72,12 +75,12 @@ def full_known_bfs(
                     continue
                 if ct == SPAWN and not allow_spawn:
                     continue
-                # Ball danger only applies on first turn (steps <= 8)
-                if nd <= 8 and ball_idx:
+                # Ball danger applies across the full first-turn step range (up to 10+ with speed=8+boots!)
+                if nd <= ball_turn_steps and ball_idx:
                     if nidx in ball_idx or (cur, nidx) in ball_edge_idx:
                         continue
                 if trap_until and nidx in trap_until:
-                    if tno + (nd - 1) // 5 >= trap_until[nidx]:
+                    if tno + (nd - 1) // eff_speed >= trap_until[nidx]:
                         continue
                 dist[nidx] = nd
                 parent[nidx] = cur
@@ -96,11 +99,11 @@ def full_known_bfs(
                     continue
                 if ct == SPAWN and not allow_spawn:
                     continue
-                if nd <= 8 and ball_idx:
+                if nd <= ball_turn_steps and ball_idx:
                     if nidx in ball_idx or (cur, nidx) in ball_edge_idx:
                         continue
                 if trap_until and nidx in trap_until:
-                    if tno + (nd - 1) // 5 >= trap_until[nidx]:
+                    if tno + (nd - 1) // eff_speed >= trap_until[nidx]:
                         continue
                 dist[nidx] = nd
                 parent[nidx] = cur

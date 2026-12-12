@@ -53,11 +53,13 @@ class MouseState:
 
     @property
     def max_dash_range(self) -> int:
-        return 8 + 2 * self.boots
+        # Official rule: dash range = speed + 3 (speed already includes +2 boots on live server;
+        # max(self.speed, 5 + 2*boots) preserves compatibility with synthetic unit tests).
+        return max(self.speed, 5 + 2 * self.boots) + 3
 
     @property
     def boosted_dash_range(self) -> int:
-        return 11 + 2 * self.boots
+        return max(self.speed, 5 + 2 * self.boots) + 6
 
 
 @dataclass
@@ -87,11 +89,13 @@ class EnemyState:
 
     @property
     def max_dash_range(self) -> int:
-        return 8 + 2 * self.boots
+        # Official rule: dash range = speed + 3 (speed already includes +2 boots on live server;
+        # max(self.speed, 5 + 2*boots) preserves compatibility with synthetic unit tests).
+        return max(self.speed, 5 + 2 * self.boots) + 3
 
     @property
     def boosted_dash_range(self) -> int:
-        return 11 + 2 * self.boots
+        return max(self.speed, 5 + 2 * self.boots) + 6
 
 
 @dataclass

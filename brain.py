@@ -855,6 +855,11 @@ class SquadBrain:
             reverse=True,
         )
         killed_enemies: set[str] = set()
+        # Count how many distinct enemies each mouse can dash (use least-flexible mice first!)
+        mouse_target_flex: dict[str, int] = {}
+        for opts_e in options_by_enemy.values():
+            for o in opts_e:
+                mouse_target_flex[o.mouse_id] = mouse_target_flex.get(o.mouse_id, 0) + 1
 
         def _pick_combo(e: EnemyState) -> tuple[list[DashOption], list[DashOption], int]:
             opts = [
@@ -864,16 +869,35 @@ class SquadBrain:
             ]
             if not opts:
                 return [], [], 0
+            armor_hits = e.armor
+            # Fast-path 1-mouse execution: pick the MINIMUM-OVERKILL, least-flexible killer
+            # so we never burn a 50-dmg backstabber on a 20-HP enemy when a 20-dmg mouse can finish it!
+            if armor_hits == 0:
+                solo_kills = [o for o in opts if o.raw_damage >= e.hp]
+                if solo_kills:
+                    best_solo = min(
+                        solo_kills,
+                        key=lambda o: (
+                            1 if o.boost else 0,
+                            o.raw_damage,  # minimum overkill!
+                            mouse_target_flex.get(o.mouse_id, 1),  # save multi-target mice!
+                            1 if world.mice[o.mouse_id].immunity_turns > 0 else 0,
+                            0 if world.mice[o.mouse_id].armor > 0 else 1,
+                            -world.mice[o.mouse_id].hp,
+                        ),
+                    )
+                    return opts, [best_solo], best_solo.raw_damage
+
             opts.sort(
                 key=lambda o: (
                     -o.raw_damage,
                     1 if o.boost else 0,
+                    mouse_target_flex.get(o.mouse_id, 1),
                     1 if world.mice[o.mouse_id].immunity_turns > 0 else 0,
                     0 if world.mice[o.mouse_id].armor > 0 else 1,
                     -world.mice[o.mouse_id].hp,
                 )
             )
-            armor_hits = e.armor
             chosen: list[DashOption] = []
             local_stops: set[tuple[int, int]] = set()
             dmg_sum = 0
@@ -1315,8 +1339,8 @@ class SquadBrain:
             vx = x1 - x0
             vy = y1 - y0
             steps = max(1, len(e.walked) - 1)
-            px = int(round(e.x + (vx / steps) * min(4, e.speed)))
-            py = int(round(e.y + (vy / steps) * min(4, e.speed)))
+            px = int(round(e.x + (vx / steps) * min(max(4, e.speed - 2), e.speed)))
+            py = int(round(e.y + (vy / steps) * min(max(4, e.speed - 2), e.speed)))
             if world.cell_type(px, py) == CELL:
                 return (px, py)
         return (e.x, e.y)
@@ -1353,7 +1377,8 @@ class SquadBrain:
     ) -> tuple[dict[str, Any], list[tuple[int, int]], str] | None:
         if not world.enemies or m.immunity_turns > 0:
             return None
-        kite_radius = 19 if self.mode == "adaptive" else 13
+        max_e_dash = max((e.max_dash_range for e in world.enemies.values()), default=8)
+        kite_radius = max(19, max_e_dash + 8) if self.mode == "adaptive" else max(13, max_e_dash + 5)
         close_enemies = [
             e for e in world.enemies.values()
             if e.dash_cooldown <= 1 and abs(e.x - m.x) + abs(e.y - m.y) <= kite_radius
@@ -1361,7 +1386,8 @@ class SquadBrain:
         if not close_enemies:
             return None
 
-        near_13 = [e for e in close_enemies if abs(e.x - m.x) + abs(e.y - m.y) <= 13]
+        near_r = max(13, max_e_dash + 5)
+        near_13 = [e for e in close_enemies if abs(e.x - m.x) + abs(e.y - m.y) <= near_r]
         # In wolfpack: kite if <=30 HP (always) OR <=50 HP while on dash CD>=2 (so cd==1 still pre-closes to strike!).
         wolf_kite_hp = 50 if m.dash_cooldown >= 2 else 30
         wounded_kite = (
@@ -1424,7 +1450,7 @@ class SquadBrain:
                     continue
                 end_facing = DELTA_TO_DIR.get((px - nx, py - ny), m.facing)
                 face_bonus = 0.0
-                if min_ed <= 11:
+                if min_ed <= max(11, closest_e.max_dash_range + 3):
                     if end_facing == closest_e.facing:
                         face_bonus = -6.0  # avoid exposing 50-dmg back!
                     elif end_facing == OPPOSITE_DIR.get(closest_e.facing):
@@ -1520,7 +1546,8 @@ class SquadBrain:
                 # Evaluate ALL unreserved reachable end cells AND ALL 4 approach directions!
                 # Checking every neighbor (nx, ny) with dist[nx, ny] + 1 <= m.speed lets any mouse
                 # finish on (px, py) with the exact `end_facing` needed for a 4-sided 110-HP pincer!
-                if ed <= 18:
+                hunt_close_r = max(18, m.max_dash_range + m.speed + 2)
+                if ed <= hunt_close_r:
                     taken_facings = getattr(self, "_turn_hunt_facings", {}).get(target_e.id, set())
                     p1_dir, p2_dir = PERP_DIRS.get(target_e.facing, ("left", "right"))
                     best_end: tuple[int, int] | None = None
@@ -1548,13 +1575,14 @@ class SquadBrain:
                             and target_e.dash_cooldown == 0
                         )
                         if cd_spacing:
-                            safe_r = 11.0 if target_e.boots > 0 else 9.5
+                            safe_r = float(target_e.max_dash_range) + (1.0 if target_e.boots > 0 else 1.5)
                             dist_score = -abs(md_pred - safe_r) * 9.0 + min(md_now, safe_r + 1.0) * 3.0
                         elif self.mode == "wolfpack" and m.dash_cooldown == 1 and m.hp < 60 and m.armor == 0 and target_e.dash_cooldown == 0:
-                            safe_r = 9.0 if target_e.boots > 0 else 7.5
+                            safe_r = float(target_e.max_dash_range) - (1.0 if target_e.boots > 0 else 0.5)
                             dist_score = -abs(md_pred - safe_r) * 8.0 + min(md_now, safe_r + 1.0) * 2.5
                         else:
-                            dist_score = -abs(md_pred - 3.5) * 8.0 - md_now * 2.0
+                            ideal_d = 4.5 if m.max_dash_range >= 11 else 3.5
+                            dist_score = -abs(md_pred - ideal_d) * 8.0 - md_now * 2.0
 
                         behind_enemy = ((px - target_e.x) * efx + (py - target_e.y) * efy) < 0
                         occluded = self._ally_blocks_los(px, py, target_e.x, target_e.y, reserved_ends)
@@ -1884,11 +1912,13 @@ class SquadBrain:
         )
 
         dist_idx, parent_idx = full_known_bfs(
-            world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=(cautious or m.cap == 0)
+            world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=(cautious or m.cap == 0),
+            step_speed=m.speed,
         )
         if len(dist_idx) <= 4 and not cautious:
             dist_idx, parent_idx = full_known_bfs(
-                world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=False
+                world, m.pos, allow_spawn=in_spawn, avoid_balls=True, avoid_traps=False,
+                step_speed=m.speed,
             )
 
         # MODE 1: ESCAPE SPAWN IMMEDIATELY

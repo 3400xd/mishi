@@ -980,6 +980,33 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         # All 3 enemies must get surrounded / engaged across the 7 mice
         self.assertGreaterEqual(len(brain2._turn_hunt_facings), 2)
 
+    def test_v30_speed8_unlocks_11_cell_dash_and_14_cell_boost(self):
+        world = WorldState(round_id="r_v30_spd8")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 396.5
+        cells = [[x, 411] for x in range(790, 810)]
+        # With updated official rules (speed=8), mouse at 792 MUST dash enemy at 804 (pre=803, 11 steps!)
+        world.update({
+            "roundId": "r_v30_spd8",
+            "turnNo": 50,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [792, 411], "facing": "right", "hp": 100, "speed": 8, "dashCooldown": 0},
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "t1", "position": [804, 411], "facing": "right", "hp": 50, "speed": 8,
+                 "dashCooldown": 2, "seenBy": ["w0"]},
+            ],
+        }, 1000.0)
+        world.mouse_left_spawn["w0"] = True
+        self.assertEqual(world.mice["w0"].max_dash_range, 11)
+        self.assertEqual(world.mice["w0"].boosted_dash_range, 14)
+        brain = SquadBrain(mode="wolfpack")
+        cmd = brain.decide(world, 1000.0)
+        self.assertEqual(cmd["mice"][0].get("target"), "e1")
+        self.assertEqual(len(cmd["mice"][0]["path"]), 12)  # 11 travel steps + enemy cell!
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):

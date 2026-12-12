@@ -36,7 +36,7 @@ class SimMouse:
 
     @property
     def speed(self) -> int:
-        return 5 + 2 * self.boots
+        return 8 + 2 * self.boots
 
     @property
     def max_coins(self) -> int:
@@ -48,11 +48,11 @@ class SimMouse:
 
     @property
     def max_dash_range(self) -> int:
-        return 8 + 2 * self.boots
+        return 11 + 2 * self.boots
 
     @property
     def boosted_dash_range(self) -> int:
-        return 11 + 2 * self.boots
+        return 14 + 2 * self.boots
 
 
 @dataclass
@@ -139,14 +139,14 @@ class DatsEscapeSimulator:
             chosen_room = None
             for room in rooms:
                 free = [p for p in room if p not in occupied]
-                if len(free) >= 5:
-                    chosen_room = free[:5]
+                if len(free) >= 7:
+                    chosen_room = free[:7]
                     break
             if chosen_room is None:
-                # Fallback: any 5 free outer cells
+                # Fallback: any 7 free outer cells
                 free_o = [p for p in self.map.outer_ring_cells if p not in occupied]
-                if len(free_o) >= 5:
-                    chosen_room = self.rng.sample(free_o, 5)
+                if len(free_o) >= 7:
+                    chosen_room = self.rng.sample(free_o, 7)
             if chosen_room is None:
                 continue
             ts.expedition_lost = 0
@@ -156,7 +156,7 @@ class DatsEscapeSimulator:
                 in_sp = self.map.cell(px, py) == SPAWN
                 m = SimMouse(
                     id=mid, team=tname, x=px, y=py, facing="up",
-                    in_spawn=in_sp, immunity_turns=0 if in_sp else 5,
+                    in_spawn=in_sp, immunity_turns=0 if in_sp else 8,
                     walked=[(px, py)],
                 )
                 self.mice[mid] = m
@@ -797,7 +797,7 @@ class DatsEscapeSimulator:
                 self.teams[m.team].distance += 1
                 if m.in_spawn and self.map.cell(nx, ny) != SPAWN:
                     m.in_spawn = False
-                    m.immunity_turns = 5
+                    m.immunity_turns = 8
                 ttype = self._is_trap_active((nx, ny))
                 if ttype is not None:
                     final_reason = self._trigger_stationary_trap(m, (nx, ny), ttype)

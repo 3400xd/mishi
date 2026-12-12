@@ -251,7 +251,7 @@ class TopCombatOpponent:
                         continue
                     if pre in enemy_pos and pre != (ex, ey):
                         continue
-                    base_r = 8 + 2 * m["equipment"]["boots"]
+                    base_r = m["speed"] + 3
                     max_r = (base_r + 3) if (self.p.boost_kill and m["pocket"]["cheese"] >= 1 and pass_no == 1) else base_r
                     dp = self._dash_path(own_pos[mid], pre, max_r, not self.left_spawn.get(mid, True))
                     if dp is None:
