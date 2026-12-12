@@ -5,6 +5,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 from escort import Escort, choose_escort
+from heist import Heist
 
 from config import (
     CELL,
@@ -61,6 +62,7 @@ class SquadBrain:
 
     def __init__(self, mode: str = "wolfpack") -> None:
         self.mode = mode
+        self.heist = Heist() if mode == "heist" else None
         self.last_paths: dict[str, list[tuple[int, int]]] = {}
         self.last_dash_targets: dict[str, tuple[str, tuple[int, int]]] = {}
         self.mouse_goals: dict[str, tuple[int, int]] = {}
@@ -82,6 +84,8 @@ class SquadBrain:
 
     def reset(self, round_id: str) -> None:
         self.round_id = round_id
+        if self.heist is not None:
+            self.heist = Heist()
         self.last_paths.clear()
         self.last_dash_targets.clear()
         self.mouse_goals.clear()
@@ -176,6 +180,8 @@ class SquadBrain:
             self.reset(world.round_id)
 
         self.process_feedback(world)
+        if self.heist is not None:
+            return self.heist.decide(self, world, world.turns_left(now_ts))
 
         previous_guard = self.escort.guard.id if self.escort else None
         self.escort = None
@@ -766,17 +772,8 @@ class SquadBrain:
                 }
         return threats
 
-    def _plan_dashes(
-        self,
-        world: WorldState,
-        threats: dict[str, dict[str, Any]],
-        hunter_ids: set[str],
-        reserved_dash_ends: set[tuple[int, int]],
-        carriers: set[str],
-    ) -> dict[str, dict[str, Any]]:
-        if not world.enemies:
-            return {}
-
+    def _dash_options(self, world: WorldState, carriers: set[str],
+                      cargo_only: bool = False) -> dict[str, list[DashOption]]:
         options_by_enemy: dict[str, list[DashOption]] = {}
         for m in world.mice.values():
             if m.dash_cooldown > 0 or m.id in carriers:
@@ -789,6 +786,8 @@ class SquadBrain:
             max_r = m.boosted_dash_range if m.cheese >= 1 else m.max_dash_range
 
             for e in world.enemies.values():
+                if cargo_only and not e.coins:
+                    continue
                 if e.immunity_turns > 0 or m.id not in e.seen_by:
                     continue
                 pre = (e.x - fx, e.y - fy)
@@ -835,6 +834,19 @@ class SquadBrain:
                     )
                 )
 
+        return options_by_enemy
+
+    def _plan_dashes(
+        self,
+        world: WorldState,
+        threats: dict[str, dict[str, Any]],
+        hunter_ids: set[str],
+        reserved_dash_ends: set[tuple[int, int]],
+        carriers: set[str],
+    ) -> dict[str, dict[str, Any]]:
+        if not world.enemies:
+            return {}
+        options_by_enemy = self._dash_options(world, carriers)
         dash_cmds: dict[str, dict[str, Any]] = {}
         used_mice: set[str] = set()
 

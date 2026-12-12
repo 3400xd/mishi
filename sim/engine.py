@@ -8,6 +8,8 @@ from typing import Any, Callable
 from config import BALL_SPEED, CELL, DELTA_TO_DIR, DIRS, EXIT, OPPOSITE_DIR, SPAWN, TRAP_DISABLE_TURNS, WALL
 from sim.mapgen import SimMap
 
+TURN_SECONDS = 1.5
+
 
 @dataclass
 class SimMouse:
@@ -22,6 +24,7 @@ class SimMouse:
     in_spawn: bool = True
     spawn_turns: int = 0
     coins: int = 0
+    stolen: int = 0
     cheese: int = 0
     boots: int = 0
     belt: int = 0
@@ -69,6 +72,8 @@ class TeamStats:
     kills: int = 0
     deaths: int = 0
     coins_evacuated: int = 0
+    stolen_picked: int = 0
+    stolen_evacuated: int = 0
     mice_evacuated: int = 0
     trap_hits: int = 0
     ball_deaths: int = 0
@@ -88,14 +93,14 @@ def _dash_damage(attacker_facing: str, defender_facing: str) -> int:
 
 class DatsEscapeSimulator:
     """
-    Faithful 8-step DatsEscape server simulator implementing official rules:
+    Local approximation of the eight DatsEscape resolution phases.
     1. Active stationary traps underfoot (hatch -50/cap, teleport r<=10)
     2. Spawn delay damage after 10 turns (-10 HP)
     3. Facing turns & cheese healing (+50 HP each)
-    4. Attacking dashes (seenBy check, range 8+2*boots+3*boost, collision resolution, traps on path)
+    4. Attacking dashes (seenBy check, range 11+2*boots+3*boost, collision resolution, traps on path)
     5. Simultaneous dash hits (50/30/20, armor absorbs 1 hit, unique-max-damage kill credit)
     6. Recall (<= 2 alive mice)
-    7. Normal moves (speed 5+2*boots, collision resolution, traps on path) + rolling balls (speed 6, -75/cap)
+    7. Normal moves (speed 8+2*boots, collision resolution, traps on path) + rolling balls (speed 6, -75/cap)
     8. Loot/bag pickup on end cell, center evacuation (+1 + 15*coins), expedition penalty, 5-turn respawn.
     """
 
@@ -109,6 +114,10 @@ class DatsEscapeSimulator:
         self.map = sim_map
         self.agents = agents
         self.max_turns = max_turns
+        # Equivalent of the public /api/rounds schedule, independent of fog of war.
+        for agent in agents.values():
+            if hasattr(agent, "round_end_ts"):
+                agent.round_end_ts = max_turns * TURN_SECONDS
         self.rng = random.Random(seed)
         self.turn_no = 0
         self.mouse_seq = 0
@@ -119,6 +128,8 @@ class DatsEscapeSimulator:
         self.balls: list[SimBall] = [SimBall(x, y, f) for x, y, f in sim_map.initial_balls]
         self.loot: dict[tuple[int, int, str], int] = dict(sim_map.initial_loot)
         self.bags: dict[tuple[int, int], dict[str, int]] = {}
+        # Simulation telemetry only. Never expose ownership via build_arena_for_team.
+        self.bag_owners: dict[tuple[int, int], list[str]] = {}
 
         # Spawn all teams at turn 0
         self._spawn_waiting_teams(initial=True)
@@ -262,7 +273,7 @@ class DatsEscapeSimulator:
             team_cells |= vc
             team_walls |= vw
             mouse_sees_enemies[m.id] = se
-            for eid in se:
+            for eid in sorted(se):
                 enemy_seen_by.setdefault(eid, set()).add(m.id)
 
         evac_vis = [list(p) for p in team_cells if p in self.map.exit_cells]
@@ -276,11 +287,18 @@ class DatsEscapeSimulator:
             "coin": "coins", "cheese": "cheese", "boots": "boots",
             "belt": "belts", "armor": "armors", "cap": "caps",
         }
+        # Equipment is an unidentified bag until a mouse stands on it.
+        bags_vis = []
         for (lx, ly, k), amt in self.loot.items():
             if amt > 0 and (lx, ly) in team_cells:
-                loot_lists[kind_to_field[k]].append([lx, ly, amt])
+                if k in ("coin", "cheese"):
+                    loot_lists[kind_to_field[k]].extend([[lx, ly]] * amt)
+                else:
+                    bag = {"position": [lx, ly]}
+                    if (lx, ly) in own_positions:
+                        bag[k] = amt
+                    bags_vis.append(bag)
 
-        bags_vis = []
         for (bx, by), contents in self.bags.items():
             if (bx, by) in team_cells:
                 if (bx, by) in own_positions:
@@ -333,7 +351,7 @@ class DatsEscapeSimulator:
         arena: dict[str, Any] = {
             "roundId": self.map.map_id,
             "turnNo": self.turn_no,
-            "nextTurnIn": 1.5,
+            "nextTurnIn": TURN_SECONDS,
             "size": [self.map.width, self.map.height],
             "mice": mice_json,
             "cells": [list(p) for p in team_cells],
@@ -382,6 +400,8 @@ class DatsEscapeSimulator:
         return "teleport"
 
     def _drop_bag(self, m: SimMouse) -> None:
+        if m.coins:
+            self.bag_owners.setdefault(m.pos, []).extend([m.team] * m.coins)
         contents = {
             "coins": m.coins, "cheese": m.cheese,
             "boots": m.boots, "belt": m.belt, "armor": m.armor, "cap": m.cap,
@@ -470,7 +490,7 @@ class DatsEscapeSimulator:
         recorded_arena: dict[str, Any] | None = None
         recorded_cmd: dict[str, Any] | None = None
 
-        now_ts = float(self.turn_no) * 1.5
+        now_ts = float(self.turn_no) * TURN_SECONDS
         for tname, agent in self.agents.items():
             arena, m_sees = self.build_arena_for_team(tname, mouse_pos_map)
             team_seen_enemies[tname] = m_sees
@@ -902,6 +922,13 @@ class DatsEscapeSimulator:
                     m.cheese += take; bag["cheese"] -= take
                 if bag.get("coins", 0) > 0 and m.coins < m.max_coins:
                     take = min(bag["coins"], m.max_coins - m.coins)
+                    owners = self.bag_owners.get(m.pos, [])
+                    stolen = sum(team != m.team for team in owners[:take])
+                    self.teams[m.team].stolen_picked += stolen
+                    m.stolen += stolen
+                    del owners[:take]
+                    if not owners:
+                        self.bag_owners.pop(m.pos, None)
                     m.coins += take; bag["coins"] -= take
                 if not any(v > 0 for v in bag.values()):
                     del self.bags[(px, py)]
@@ -911,6 +938,7 @@ class DatsEscapeSimulator:
                 ts = self.teams[m.team]
                 ts.score += 1 + 15 * m.coins
                 ts.coins_evacuated += m.coins
+                ts.stolen_evacuated += m.stolen
                 ts.mice_evacuated += 1
                 m.alive = False
                 if m.id in move_rep_by_id:

@@ -61,6 +61,21 @@ def generate_map(seed: int, size: int = 241) -> SimMap:
     def idx(x: int, y: int) -> int:
         return y * w + x
 
+    def bend(r: float, angle: float, delta: float, steps: int = 1) -> float:
+        # A jump in angle used to leave disconnected pieces of a spoke.
+        # Sample at <1 cell and widen by one to connect diagonal steps too.
+        steps = max(steps, math.ceil(abs(delta) * r * 2))
+        for i in range(1, steps + 1):
+            a = angle + delta * i / steps
+            px = round(cx + r * math.cos(a))
+            py = round(cy + r * math.sin(a))
+            for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+                x, y = px + dx, py + dy
+                if grid[idx(x, y)] == WALL:
+                    grid[idx(x, y)] = CELL
+                    inner_cells.append((x, y))
+        return angle + delta
+
     # 1. Carve outer ring (R - 9.5 .. R - 3.5) and middle ring (R*0.48 .. R*0.52) and center room
     outer_ring_cells: list[tuple[int, int]] = []
     inner_cells: list[tuple[int, int]] = []
@@ -114,13 +129,7 @@ def generate_map(seed: int, size: int = 241) -> SimMap:
             if rng.random() < 0.22:
                 jog = rng.choice((-1, 1)) * rng.uniform(0.03, 0.07)
                 steps_j = rng.randint(3, 7)
-                for sj in range(steps_j):
-                    cur_ang += jog / steps_j
-                    jx = int(round(cx + cur_r * math.cos(cur_ang)))
-                    jy = int(round(cy + cur_r * math.sin(cur_ang)))
-                    if 1 <= jx < w - 1 and 1 <= jy < h - 1 and grid[idx(jx, jy)] == WALL:
-                        grid[idx(jx, jy)] = CELL
-                        inner_cells.append((jx, jy))
+                cur_ang = bend(cur_r, cur_ang, jog, steps_j)
             cur_r -= 0.85
 
     # Inner spokes: middle ring -> center (3-4 true paths + 6 dead ends)
@@ -142,7 +151,7 @@ def generate_map(seed: int, size: int = 241) -> SimMap:
                             grid[idx(nx, ny)] = CELL
                             inner_cells.append((nx, ny))
             if rng.random() < 0.25:
-                cur_ang += rng.choice((-1, 1)) * rng.uniform(0.05, 0.12)
+                cur_ang = bend(cur_r, cur_ang, rng.choice((-1, 1)) * rng.uniform(0.05, 0.12))
             cur_r -= 0.85
 
     # Add a few random pillar walls inside outer ring (like real maps have slight outer-ring obstacles)
@@ -221,6 +230,12 @@ def generate_map(seed: int, size: int = 241) -> SimMap:
             if all(grid[idx(bx + dx * k, by + dy * k)] == CELL for k in range(1, 5)
                    if 1 <= bx + dx * k < w - 1 and 1 <= by + dy * k < h - 1):
                 initial_balls.append((bx, by, face))
+                for sign in (-1, 1):
+                    tx, ty = bx, by
+                    while 0 <= tx < w and 0 <= ty < h and grid[idx(tx, ty)] != WALL:
+                        hatches.discard((tx, ty))
+                        teleports.discard((tx, ty))
+                        tx, ty = tx + sign * dx, ty + sign * dy
                 break
 
     # 5. Place realistic initial loot (outer ring + rich inner maze coins/gear)

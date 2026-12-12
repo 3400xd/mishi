@@ -19,10 +19,10 @@ from sim.mapgen import generate_map
 from sim.opponents import build_realistic_lobby
 
 
-def run_single_map(args: tuple[int, int, int, str, str]) -> dict[str, Any]:
-    map_idx, seed, turns, mode, out_dir_str = args
+def run_single_map(args: tuple[int, int, int, str, str, int | None]) -> dict[str, Any]:
+    map_idx, seed, turns, mode, out_dir_str, fixed_size = args
     t0 = time.monotonic()
-    size = 221 + (map_idx % 5) * 16  # 10 varied circular arenas (221..285)
+    size = fixed_size or 221 + (map_idx % 5) * 16
     sim_map = generate_map(seed=seed, size=size)
     agents = build_realistic_lobby(our_mode=mode)
     sim = DatsEscapeSimulator(sim_map=sim_map, agents=agents, max_turns=turns, seed=seed * 31 + 7)
@@ -80,6 +80,8 @@ def run_single_map(args: tuple[int, int, int, str, str]) -> dict[str, Any]:
                 "deaths": s.deaths,
                 "kd": round(s.kills / max(1, s.deaths), 2),
                 "coins": s.coins_evacuated,
+                "stolen_picked": s.stolen_picked,
+                "stolen_evacuated": s.stolen_evacuated,
                 "evacs": s.mice_evacuated,
                 "traps": s.trap_hits,
                 "ballDeaths": s.ball_deaths,
@@ -109,17 +111,27 @@ def run_single_map(args: tuple[int, int, int, str, str]) -> dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run 10 parallel independent DatsEscape benchmark matches")
+    parser = argparse.ArgumentParser(description="Run independent DatsEscape benchmark matches")
     parser.add_argument("--maps", type=int, default=10)
     parser.add_argument("--turns", type=int, default=450)
-    parser.add_argument("--mode", default="wolfpack")
-    parser.add_argument("--tag", default="baseline_v22")
+    parser.add_argument("--mode", default="wolfpack", choices=["heist", "wolfpack", "adaptive", "hybrid"])
+    parser.add_argument("--seed", type=int, default=1001, help="first map seed, increments by 17")
+    parser.add_argument("--size", type=int, help="fixed odd map size (121..1199)")
+    parser.add_argument("--tag", help="output folder name (default: strategy name)")
     parser.add_argument("--workers", type=int, default=10)
+    parser.add_argument("--output", type=Path, default=ROOT / "sim_logs")
     args = parser.parse_args()
+    if not args.tag:
+        args.tag = args.mode
+    if min(args.maps, args.turns, args.workers) < 1:
+        parser.error("--maps, --turns and --workers must be positive")
+    if args.size is not None and not (121 <= args.size < 1200 and args.size % 2):
+        parser.error("--size must be odd and between 121 and 1199")
 
-    out_dir = ROOT / "sim_logs" / args.tag
+    out_dir = args.output.resolve() / args.tag
     out_dir.mkdir(parents=True, exist_ok=True)
-    tasks = [(i + 1, 1001 + i * 17, args.turns, args.mode, str(out_dir)) for i in range(args.maps)]
+    tasks = [(i + 1, args.seed + i * 17, args.turns, args.mode, str(out_dir), args.size)
+             for i in range(args.maps)]
 
     t_all = time.monotonic()
     results: list[dict[str, Any]] = []
@@ -133,7 +145,7 @@ def main() -> None:
             print(
                 f"[Map {res['map_idx']:02d} {res['size']}x{res['size']} {res['elapsed_s']:4.1f}s] "
                 f"sthudel=#{me['rank']:2d} pts={me['score']:3d} K={me['kills']:3d} D={me['deaths']:2d} KD={me['kd']:.2f} "
-                f"c={me['coins']:2d} tr={me['traps']:2d} | #1={t1['team']}({t1['score']}pts {t1['kills']}K/{t1['deaths']}D c={t1['coins']})",
+                f"c={me['coins']:2d} evac={me['evacs']:2d} tr={me['traps']:2d} | #1={t1['team']}({t1['score']}pts {t1['kills']}K/{t1['deaths']}D c={t1['coins']})",
                 flush=True,
             )
 
@@ -146,18 +158,21 @@ def main() -> None:
         for row in res["scoreboard"]:
             t = row["team"]
             ranks_by_team[t].append(row["rank"])
-            a = agg.setdefault(t, {"pts": 0, "kills": 0, "deaths": 0, "coins": 0, "traps": 0, "wins": 0, "top3": 0})
+            a = agg.setdefault(t, {"pts": 0, "kills": 0, "deaths": 0, "coins": 0, "evacs": 0, "traps": 0, "wins": 0, "top3": 0})
             a["pts"] += row["score"]
             a["kills"] += row["kills"]
             a["deaths"] += row["deaths"]
             a["coins"] += row["coins"]
+            for key in ("stolen_picked", "stolen_evacuated"):
+                a[key] = a.get(key, 0) + row[key]
+            a["evacs"] += row["evacs"]
             a["traps"] += row["traps"]
             if row["rank"] == 1:
                 a["wins"] += 1
             if row["rank"] <= 3:
                 a["top3"] += 1
 
-    print(f"\n================ 10-MAP TOURNAMENT SUMMARY ({args.tag}, {time.monotonic() - t_all:.1f}s) ================")
+    print(f"\n================ {args.maps}-MAP TOURNAMENT SUMMARY ({args.tag}, {time.monotonic() - t_all:.1f}s) ================")
     ranked = sorted(agg.items(), key=lambda kv: (kv[1]["pts"], kv[1]["kills"]), reverse=True)
     for i, (tname, a) in enumerate(ranked, 1):
         avg_r = sum(ranks_by_team[tname]) / len(ranks_by_team[tname])
@@ -165,7 +180,9 @@ def main() -> None:
         mark = "  <=== US" if tname == "sthudel" else ""
         print(
             f"{i:2d}. {tname:14s} total_pts={a['pts']:4d} avg_rank={avg_r:4.1f} wins={a['wins']:2d} top3={a['top3']:2d} "
-            f"K={a['kills']:4d} D={a['deaths']:3d} KD={kd:.2f} coins={a['coins']:3d} traps={a['traps']:3d}{mark}"
+            f"K={a['kills']:4d} D={a['deaths']:3d} KD={kd:.2f} coins={a['coins']:3d} "
+            f"stolen_banked={a['stolen_evacuated']:3d}/{a['stolen_picked']} "
+            f"evacs={a['evacs']:3d} traps={a['traps']:3d}{mark}"
         )
 
     # Aggregate sthudel diagnostics
@@ -201,13 +218,13 @@ def main() -> None:
     }
     summary_path = out_dir / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print("\n=== sthudel 10-map diagnostics ===")
+    print(f"\n=== sthudel {args.maps}-map diagnostics ===")
     print("  dash_res:", dict(tot_dash))
     print("  focus:", dict(sorted(tot_focus.items())))
     print("  death_roles:", dict(tot_deaths.most_common(8)))
     print("  mv_reasons:", dict(tot_mv))
     print("  roles:", tot_roles.most_common(10))
-    print(f"Saved full summary + 10 match JSONLs to: {out_dir}")
+    print(f"Saved full summary + {args.maps} match JSONLs to: {out_dir}")
 
 
 if __name__ == "__main__":

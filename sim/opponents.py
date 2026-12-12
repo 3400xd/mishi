@@ -42,12 +42,14 @@ class RealSquadWrapper:
     def __init__(self, mode: str = "wolfpack") -> None:
         self.world = WorldState()
         self.brain = SquadBrain(mode=mode)
+        self.round_end_ts: float | None = None
 
     def __call__(self, arena: dict[str, Any], now_ts: float) -> dict[str, Any]:
         rid = str(arena.get("roundId", ""))
         if self.world.round_id != rid:
             self.world = WorldState(round_id=rid)
             self.brain.reset(rid)
+        self.world.round_end_ts = self.round_end_ts
         self.world.update(arena, now_ts)
         return self.brain.decide(self.world, now_ts)
 

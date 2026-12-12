@@ -43,6 +43,8 @@ def sync_round_schedule(api: RateLimitedAPI, world: WorldState) -> tuple[bool, f
         code, data = api.get_rounds()
     except Exception as e:
         print(f"[ROUNDS] error: {e}", flush=True)
+        if "WinError 10013" in str(e):
+            raise SystemExit("Windows denied network access. No connection to the game server.")
         return True, 1.0
 
     if code != 200 or not isinstance(data, dict):
@@ -73,14 +75,14 @@ def sync_round_schedule(api: RateLimitedAPI, world: WorldState) -> tuple[bool, f
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="DatsEscape v12 Championship Bot")
+    parser = argparse.ArgumentParser(description="DatsEscape squad bot")
     parser.add_argument(
         "--env",
         choices=["auto", "test", "prod"],
         default="auto",
         help="'auto' plays test and automatically switches to prod the instant final rounds start!",
     )
-    parser.add_argument("--mode", choices=["wolfpack", "hybrid", "adaptive"], default="wolfpack")
+    parser.add_argument("--mode", choices=["heist", "wolfpack", "hybrid", "adaptive"], default="heist")
     parser.add_argument("--no-viz", action="store_true")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--max-turns", type=int, default=0, help="Stop after N turns (0=forever)")
@@ -115,7 +117,7 @@ def main() -> None:
             viz = None
 
     print(
-        f"[BOT] v12 Starting on {current_env.upper()} ({cfg.base_url}) "
+        f"[BOT] Starting on {current_env.upper()} ({cfg.base_url}) "
         f"mode={args.mode} auto_prod={auto_mode}",
         flush=True,
     )
@@ -124,6 +126,7 @@ def main() -> None:
     last_round_id = ""
     last_schedule_check = 0.0
     last_prod_watch = 0.0
+    accepted_round = None
     turns_played = 0
     seen_special_keys: set[str] = set()
     round_log = None
@@ -158,6 +161,7 @@ def main() -> None:
                 if not active:
                     print(f"[{current_env.upper()} ROUNDS] Waiting {wait_s:.1f}s for next round...", flush=True)
                     time.sleep(wait_s)
+                    last_schedule_check = 0.0
                     continue
 
             try:
@@ -230,6 +234,9 @@ def main() -> None:
                         brain.last_paths.clear()
                         brain.last_dash_targets.clear()
                         print(f"[MOVE ERR] HTTP {mcode} t={tno}: {mresp}", flush=True)
+                    elif isinstance(mresp, dict) and mresp.get("code") == 0 and accepted_round != rid:
+                        accepted_round = rid
+                        print(f"[{current_env.upper()} MOVE OK] round={rid} turn={tno} HTTP 200", flush=True)
                 except Exception as e:
                     move_result = {"exception": type(e).__name__}
                     print(f"[MOVE EXC] t={tno}: {e}", flush=True)

@@ -1,5 +1,6 @@
 import unittest
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1043,7 +1044,8 @@ class MapMemoryAndScoutTests(unittest.TestCase):
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):
-        snapshots = sorted(Path(__file__).with_name("logs").glob("snap_*.json"))
+        directory = Path(os.environ.get("DATS_SNAPSHOT_DIR", Path(__file__).with_name("logs")))
+        snapshots = sorted(directory.glob("snap_*.json"))
         if not snapshots:
             self.skipTest("No captured arenas")
         for source in snapshots[:20]:
