@@ -666,8 +666,9 @@ class SquadBrain:
             if on_outer_ring and penalty <= 4 and turns_left >= 150:
                 return True
         # In wolfpack mode, aggressively recall crippled 1-2 mouse remnants so we don't waste
-        # 30-60 turns fighting 1v5 or 2v5 at 25-45% firepower! Recall penalty is only 1-2 pts.
-        if self.mode == "wolfpack" and n <= 2 and penalty <= 5:
+        # 30-60 turns fighting 1v5/1v7 or 2v5/2v7! Scales penalty cap cleanly for 5-7 mouse squads.
+        max_wp_pen = 7 if (world.expedition_lost + n) >= 6 else 5
+        if self.mode == "wolfpack" and n <= 2 and penalty <= max_wp_pen:
             free_kill_here = any(
                 e.hp <= 50 and e.armor == 0 and e.immunity_turns == 0
                 and any(m.dash_cooldown == 0 and m.id in e.seen_by for m in world.mice.values())
@@ -1471,9 +1472,9 @@ class SquadBrain:
             return kite
 
         # 1) Active Combat Pursuit & Firing-Lane Optimizer
-        # Multi-target overflow: if >=3 allies already claimed surround angles on pack_target
-        # (50+30+30 = 110 HP guaranteed next-turn execution), let hunters #4-#5 peel onto a
-        # second nearby enemy so we get 2 kills/turn instead of colliding in a 5-mouse pileup!
+        # Scalable multi-target overflow (5-7+ mice): if >=3 allies already claimed surround angles
+        # on pack_target (50+30+30 = 110 HP guaranteed execution), peel hunters #4-#6 onto the best
+        # secondary enemy that ALSO has <3 claimed sides (so 7 mice cleanly surround 2-3 targets!).
         target_e = pack_target
         hunt_facings_map = getattr(self, "_turn_hunt_facings", {})
         if (
@@ -1485,6 +1486,8 @@ class SquadBrain:
             alt_score = -1e9
             for e in world.enemies.values():
                 if e.id == target_e.id or e.immunity_turns > 1:
+                    continue
+                if len(hunt_facings_map.get(e.id, set())) >= 3:
                     continue
                 if world.dist_to_center(e.x, e.y) < R - 26.0:
                     continue
@@ -1675,8 +1678,10 @@ class SquadBrain:
             eff_dir = -wing_dir
         else:
             eff_dir = wing_dir
-        # Safe mid-highway lanes (R-5.0 .. R-8.2): always clear of R-2..3 spawn pockets & inner traps!
-        r_lane = R - 5.0 - (lane_idx % 5) * 0.8
+        # Safe mid-highway lanes (R-5.0 .. R-8.2): spreads 5-7 mice evenly without overlapping!
+        n_lanes = max(5, len(world.mice))
+        lane_step = 3.2 / max(4, n_lanes - 1)
+        r_lane = R - 5.0 - (lane_idx % n_lanes) * lane_step
         advance = (0.04 if 10.0 < arc_ahead <= 18.0 else 0.16) * eff_dir
         target_ang = my_ang + advance
         wx = world.center_x + r_lane * math.cos(target_ang)

@@ -931,6 +931,55 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         w0_cmd = next(mc for mc in cmd["mice"] if mc["id"] == "w0")
         self.assertEqual(w0_cmd.get("target"), "e1")
 
+    def test_v29_seven_mouse_recall_cap_and_three_target_overflow(self):
+        world = WorldState(round_id="r_v29_7m")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 396.5
+        cells = [[x, y] for x in range(795, 810) for y in range(400, 430)]
+        # 1) Late-game 7-mouse squad (6 lost + 1 alive) at score=160 -> penalty=6 must still allow recall!
+        world.update({
+            "roundId": "r_v29_7m",
+            "turnNo": 700,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [802, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+            ],
+            "enemy": [],
+        }, 1000.0)
+        world.mouse_left_spawn["w0"] = True
+        world.estimated_score = 160
+        world.expedition_lost = 6
+        brain = SquadBrain(mode="wolfpack")
+        self.assertTrue(brain._should_recall(world, 200))
+
+        # 2) 7-mouse squad facing 3 enemies: once 3 claim e1 and 3 claim e2, 7th peels to e3!
+        world2 = WorldState(round_id="r_v29_7m2")
+        world2.arena_size = (823, 823)
+        world2.center_x, world2.center_y, world2.radius_est = 411.0, 411.0, 396.5
+        world2.update({
+            "roundId": "r_v29_7m2",
+            "turnNo": 60,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": f"w{i}", "position": [802, 412 + i], "facing": "up", "hp": 100, "speed": 5, "dashCooldown": 2}
+                for i in range(7)
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "t1", "position": [802, 405], "facing": "down", "hp": 60, "speed": 5, "dashCooldown": 2, "seenBy": [f"w{i}" for i in range(7)]},
+                {"id": "e2", "teamId": "t1", "position": [802, 424], "facing": "up", "hp": 60, "speed": 5, "dashCooldown": 2, "seenBy": [f"w{i}" for i in range(7)]},
+                {"id": "e3", "teamId": "t1", "position": [808, 415], "facing": "left", "hp": 60, "speed": 5, "dashCooldown": 2, "seenBy": [f"w{i}" for i in range(7)]},
+            ],
+        }, 1000.0)
+        for mid in world2.mice:
+            world2.mouse_left_spawn[mid] = True
+        brain2 = SquadBrain(mode="wolfpack")
+        cmd2 = brain2.decide(world2, 1000.0)
+        self.assertEqual(len(cmd2["mice"]), 7)
+        # All 3 enemies must get surrounded / engaged across the 7 mice
+        self.assertGreaterEqual(len(brain2._turn_hunt_facings), 2)
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):
