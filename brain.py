@@ -238,9 +238,7 @@ class SquadBrain:
             eligible = [m for m in all_stable if m.id not in carriers and m.id not in scout_set]
             hunter_list = eligible[:-1] if self.mode == "hybrid" and len(eligible) == 5 and not world.exit_cells else eligible
 
-        # Keep patrol direction stable along the ring (oscillating CW<->CCW wastes turns!).
-        # Only flip direction if the entire squad has seen 0 enemies for 35+ turns AND is stuck
-        # with almost no angular progress.
+        # Flip patrol direction only after 24 consecutive empty turns (no 10-turn ping-pong!).
         if world.enemies:
             self.empty_patrol_turns = 0
         else:
@@ -392,13 +390,28 @@ class SquadBrain:
         }
 
         remaining = [m for mid, m in world.mice.items() if mid not in commands]
-        # Wounded mice (hp <= 60) plan FIRST so they get first claim on life-saving cheese/armor & safe kite tiles!
+        # Wounded mice (hp <= 60) plan FIRST for life-saving cheese/armor & safe kite tiles;
+        # among healthy hunters, front-most mice (closest to pack_target, or furthest along patrol_dir)
+        # plan FIRST so trailing mice don't slam into them or steal front surround angles!
+        alpha_t = wing_targets.get(active_dir)
+        cx_s, cy_s = world.center_x, world.center_y
+        anchor_s = wing_anchors.get(active_dir, (cx_s, cy_s))
+        anchor_ang_s = math.atan2(anchor_s[1] - cy_s, anchor_s[0] - cx_s)
+
+        def _front_order_key(m: MouseState) -> float:
+            if alpha_t is not None:
+                return float(abs(m.x - alpha_t.x) + abs(m.y - alpha_t.y))
+            ang = math.atan2(m.y - cy_s, m.x - cx_s)
+            da = (ang - anchor_ang_s + math.pi) % (2.0 * math.pi) - math.pi
+            return -(da * active_dir)
+
         remaining.sort(
             key=lambda m: (
                 0 if self._is_in_spawn(world, m) else 1,
                 0 if self._should_evacuate(world, m, turns_left) else 1,
                 0 if m.id in scout_set else 1,
                 0 if m.hp <= 60 else 1,
+                _front_order_key(m) if self.mode == "wolfpack" else float(m.hp),
                 m.hp,
                 m.id,
             )
@@ -953,10 +966,22 @@ class SquadBrain:
                 # If this mouse is ALREADY doomed to die on step 5 (or <=30 HP under active threat
                 # without armor — KITE_SAFE won't outrun a step-4 dash!), let it fire a full last-stand dash!
                 doomed_last_stand = (
-                    threat is not None
-                    and m.armor == 0
+                    m.armor == 0
                     and m.immunity_turns == 0
-                    and (threat["front_dmg"] >= m.hp or (m.hp <= 30 and threat.get("visible_max_dmg", 0) >= m.hp))
+                    and (
+                        (
+                            threat is not None
+                            and (threat["front_dmg"] >= m.hp or (m.hp <= 30 and threat.get("visible_max_dmg", 0) >= m.hp))
+                        )
+                        or (
+                            self.mode == "wolfpack"
+                            and m.hp <= 30
+                            and any(
+                                oe.dash_cooldown == 0 and abs(oe.x - m.x) + abs(oe.y - m.y) <= oe.max_dash_range + 3
+                                for oe in world.enemies.values()
+                            )
+                        )
+                    )
                 )
                 allow_spare_boost = (
                     self.mode == "wolfpack"
@@ -1336,9 +1361,11 @@ class SquadBrain:
             return None
 
         near_13 = [e for e in close_enemies if abs(e.x - m.x) + abs(e.y - m.y) <= 13]
+        # In wolfpack: kite if <=30 HP (always) OR <=50 HP while on dash CD>=2 (so cd==1 still pre-closes to strike!).
+        wolf_kite_hp = 50 if m.dash_cooldown >= 2 else 30
         wounded_kite = (
             bool(near_13)
-            and m.hp <= (50 if self.mode == "adaptive" else 30)
+            and m.hp <= (50 if self.mode == "adaptive" else wolf_kite_hp)
             and m.armor == 0
             and m.cheese == 0
         )
@@ -1443,7 +1470,31 @@ class SquadBrain:
             return kite
 
         # 1) Active Combat Pursuit & Firing-Lane Optimizer
+        # Multi-target overflow: if >=3 allies already claimed surround angles on pack_target
+        # (50+30+30 = 110 HP guaranteed next-turn execution), let hunters #4-#5 peel onto a
+        # second nearby enemy so we get 2 kills/turn instead of colliding in a 5-mouse pileup!
         target_e = pack_target
+        hunt_facings_map = getattr(self, "_turn_hunt_facings", {})
+        if (
+            self.mode == "wolfpack"
+            and target_e is not None
+            and len(hunt_facings_map.get(target_e.id, set())) >= 3
+        ):
+            alt_e: EnemyState | None = None
+            alt_score = -1e9
+            for e in world.enemies.values():
+                if e.id == target_e.id or e.immunity_turns > 1:
+                    continue
+                if world.dist_to_center(e.x, e.y) < R - 26.0:
+                    continue
+                ed2 = dist_idx.get(e.y * STRIDE + e.x)
+                if ed2 is not None and 0 < ed2 <= 22:
+                    sc2 = (200.0 if e.hp <= 50 and e.armor == 0 else (100.0 if e.hp <= 80 else 40.0)) - ed2 * 3.0
+                    if sc2 > alt_score:
+                        alt_score = sc2
+                        alt_e = e
+            if alt_e is not None:
+                target_e = alt_e
         if target_e is None:
             best_d = 45
             for e in world.enemies.values():
@@ -1542,22 +1593,36 @@ class SquadBrain:
 
                             behind_bonus = (24.0 if end_facing == target_e.facing else 12.0) if behind_enemy else 0.0
 
-                            # Penalty for exposing our BACK (50-dmg backstab!) to any armed enemy in dash range!
+                            # Exact next-turn incoming damage check at (px, py) with end_facing!
+                            # Prevents 40-50 HP mice from turning their back for a +82 strike and getting 1-shot!
                             back_exposed = False
+                            inc_dmg = 0
                             if m.armor == 0 and m.immunity_turns == 0:
+                                threat_dirs: set[str] = set()
                                 for oe in world.enemies.values():
                                     if oe.dash_cooldown > 1:
                                         continue
                                     oefx, oefy = DIRS.get(oe.facing, (0, 0))
                                     if (px - oe.x) * oefx + (py - oe.y) * oefy >= 0:
-                                        if end_facing == oe.facing and abs(px - oe.x) + abs(py - oe.y) <= oe.max_dash_range + 2:
-                                            back_exposed = True
-                                            break
-                            back_pen = -55.0 if back_exposed else 0.0
+                                        if abs(px - oe.x) + abs(py - oe.y) <= oe.max_dash_range + 2:
+                                            threat_dirs.add(oe.facing)
+                                            if end_facing == oe.facing:
+                                                back_exposed = True
+                                if threat_dirs:
+                                    inc_dmg = sum(self._dash_damage(d_dir, end_facing) for d_dir in threat_dirs)
+                            if m.armor == 0 and m.immunity_turns == 0 and m.hp <= 50 and inc_dmg >= m.hp:
+                                back_pen = -110.0
+                            elif back_exposed:
+                                back_pen = -55.0
+                            else:
+                                back_pen = 0.0
+
+                            # Avoid head-on step-7 collisions on the enemy's predicted landing cell!
+                            pred_col_pen = -24.0 if (px, py) == (pred_x, pred_y) else 0.0
 
                             sc = (
                                 dist_score + cone_bonus + strike_bonus + behind_bonus
-                                + back_pen + los_pen + crowd_pen + (nd + 1) * 1.2
+                                + back_pen + pred_col_pen + los_pen + crowd_pen + (nd + 1) * 1.2
                             )
                             if sc > best_sc:
                                 best_sc = sc
@@ -1609,7 +1674,7 @@ class SquadBrain:
             eff_dir = -wing_dir
         else:
             eff_dir = wing_dir
-        # Safe mid-highway lanes (R-5.0 .. R-8.2): always clear of R-2..3 spawn pockets!
+        # Safe mid-highway lanes (R-5.0 .. R-8.2): always clear of R-2..3 spawn pockets & inner traps!
         r_lane = R - 5.0 - (lane_idx % 5) * 0.8
         advance = (0.04 if 10.0 < arc_ahead <= 18.0 else 0.16) * eff_dir
         target_ang = my_ang + advance
@@ -1868,11 +1933,40 @@ class SquadBrain:
             if probe:
                 return {"id": m.id, "path": [list(p) for p in probe]}, probe, "PROBE_EXIT"
 
+        # MODE 2.5: ANTI-DEATH KITE BEFORE NON-SURVIVAL LOOT
+        # Allow a wounded mouse to grab immediate life-saving cheese/armor within 1 turn (if safe),
+        # otherwise kite BEFORE chasing bags/other loot!
+        if is_hunter:
+            immediate_save_loot = (
+                m.hp <= 55
+                and any(
+                    key not in claimed_loot
+                    and item.kind in ("cheese", "armor")
+                    and (item.kind == "cheese" and m.cheese < m.max_cheese or item.kind == "armor" and m.armor == 0)
+                    and 0 < dist_idx.get(item.y * STRIDE + item.x, 999) <= m.speed
+                    and not any(
+                        oe.dash_cooldown == 0 and abs(oe.x - item.x) + abs(oe.y - item.y) <= 5
+                        for oe in world.enemies.values()
+                    )
+                    for key, item in world.loot.items()
+                )
+            )
+            if not immediate_save_loot:
+                kite = self._plan_kite_retreat(world, m, dist_idx, parent_idx, reserved_ends, pack_anchor)
+                if kite is not None:
+                    return kite
+
         # MODE 3: HIGH-VALUE NEARBY LOOT (boots, armor, cheese, bags on outer ring!)
         best_loot: LootItem | None = None
         best_loot_score = 0.0
         R = world.radius_est
         resupplying = self.mode == "adaptive" and m.id in self.courier_ids
+        in_active_fight = (
+            self.mode == "wolfpack"
+            and is_hunter
+            and pack_target is not None
+            and abs(pack_target.x - m.x) + abs(pack_target.y - m.y) <= 18
+        )
         for key, item in world.loot.items():
             if key in claimed_loot:
                 continue
@@ -1884,6 +1978,26 @@ class SquadBrain:
             )
             if is_hunter and not nearby_coin and world.dist_to_center(item.x, item.y) < R - 18.0:
                 continue
+            # Never abandon an active 5v5 fight for non-combat gear (belt/cap/coin) or distant bags!
+            if in_active_fight:
+                if item.kind in ("belt", "cap", "coin"):
+                    continue
+                if d > m.speed:
+                    # Only detour >1 turn during a fight for urgent cheese when wounded, or boots/armor within 2 turns
+                    if not (
+                        (item.kind == "cheese" and m.hp <= 60 and d <= m.speed * 2)
+                        or (item.kind in ("boots", "armor") and d <= m.speed + 3)
+                    ):
+                        continue
+                if item.kind == "bag" and m.dash_cooldown == 0 and m.hp > 65:
+                    continue
+            # Death-bag guard: wounded mouse without armor must NOT walk onto loot right under an armed enemy!
+            if m.hp <= 50 and m.armor == 0 and m.immunity_turns == 0 and item.kind != "cheese":
+                if any(
+                    oe.dash_cooldown == 0 and abs(oe.x - item.x) + abs(oe.y - item.y) <= 6
+                    for oe in world.enemies.values()
+                ):
+                    continue
             if item.kind == "bag" and item.bag_contents is None and d > (35 if m.hp <= 50 else 22):
                 continue
             if is_scout and not world.exit_cells:

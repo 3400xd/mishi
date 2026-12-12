@@ -825,6 +825,66 @@ class MapMemoryAndScoutTests(unittest.TestCase):
         self.assertFalse(cmd2.get("recall"))
         self.assertEqual(cmd2["mice"][0].get("target"), "e1")
 
+    def test_wolfpack_v26_cd2_wounded_kites_and_ignores_death_bag(self):
+        world = WorldState(round_id="r_v26_kite")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, y] for x in range(795, 815) for y in range(405, 418)]
+        world.update({
+            "roundId": "r_v26_kite",
+            "turnNo": 60,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                # Wounded 50 HP on cd=2 next to armed enemy & death-bag -> MUST KITE_SAFE, not LOOT_BAG!
+                {"id": "w0", "position": [804, 411], "facing": "right", "hp": 50, "speed": 5, "dashCooldown": 2},
+                {"id": "w1", "position": [800, 411], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+                {"id": "w2", "position": [800, 412], "facing": "right", "hp": 100, "speed": 5, "dashCooldown": 0},
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "t1", "position": [809, 411], "facing": "left", "hp": 100, "speed": 5,
+                 "dashCooldown": 0, "seenBy": ["w0", "w1", "w2"]},
+            ],
+            "bags": [
+                {"position": [807, 411], "contents": {"coins": 2, "belt": 1}},
+            ],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        brain.decide(world, 1000.0)
+        self.assertEqual(brain.mouse_roles.get("w0"), "KITE_SAFE")
+
+    def test_wolfpack_v26_overflows_fourth_hunter_to_second_enemy(self):
+        world = WorldState(round_id="r_v26_ovf")
+        world.arena_size = (823, 823)
+        world.center_x, world.center_y, world.radius_est = 411.0, 411.0, 411.5
+        cells = [[x, y] for x in range(795, 815) for y in range(400, 425)]
+        world.update({
+            "roundId": "r_v26_ovf",
+            "turnNo": 60,
+            "size": [823, 823],
+            "cells": cells,
+            "mice": [
+                {"id": "w0", "position": [805, 415], "facing": "up", "hp": 100, "speed": 5, "dashCooldown": 2},
+                {"id": "w1", "position": [805, 416], "facing": "up", "hp": 100, "speed": 5, "dashCooldown": 2},
+                {"id": "w2", "position": [805, 417], "facing": "up", "hp": 100, "speed": 5, "dashCooldown": 2},
+                {"id": "w3", "position": [805, 418], "facing": "up", "hp": 100, "speed": 5, "dashCooldown": 2},
+            ],
+            "enemy": [
+                {"id": "e1", "teamId": "t1", "position": [805, 408], "facing": "down", "hp": 60, "speed": 5,
+                 "dashCooldown": 2, "seenBy": ["w0", "w1", "w2", "w3"]},
+                {"id": "e2", "teamId": "t1", "position": [805, 422], "facing": "up", "hp": 60, "speed": 5,
+                 "dashCooldown": 2, "seenBy": ["w0", "w1", "w2", "w3"]},
+            ],
+        }, 1000.0)
+        for mid in world.mice:
+            world.mouse_left_spawn[mid] = True
+        brain = SquadBrain(mode="wolfpack")
+        brain.decide(world, 1000.0)
+        # w0, w1, w2 claim 3 distinct sides on e1, so w3 overflows onto e2 (y >= 419)!
+        self.assertGreaterEqual(brain.mouse_goals["w3"][1], 419)
+
 
 class SnapshotReplayTests(unittest.TestCase):
     def test_adaptive_can_plan_from_captured_arenas(self):
